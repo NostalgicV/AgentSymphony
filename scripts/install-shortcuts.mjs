@@ -21,8 +21,8 @@ if (!useTauri) {
 
 const targetExe = useTauri ? tauriExe : electronExe;
 const targetArgs = useTauri ? '' : `"${entryScript}"`;
-const shortcutName = 'AgentWeave.lnk';
-const legacyShortcutName = '开发迭代 · Antigravity Studio.lnk';
+const shortcutName = 'AgentSymphony.lnk';
+const legacyNames = ['开发迭代 · Antigravity Studio.lnk', 'AgentWeave.lnk'];
 const psQuote = s => `'${String(s).replace(/'/g, "''")}'`;
 
 const psScript = `
@@ -32,14 +32,17 @@ $desktop = [Environment]::GetFolderPath('Desktop')
 if (-not $desktop) { $desktop = Join-Path $env:USERPROFILE 'Desktop' }
 $programs = [Environment]::GetFolderPath('Programs')
 if (-not $programs) { $programs = Join-Path $env:APPDATA 'Microsoft\\Windows\\Start Menu\\Programs' }
-$startMenu = Join-Path $programs 'AgentWeave'
+$startMenu = Join-Path $programs 'AgentSymphony'
 if (-not (Test-Path $startMenu)) { New-Item -ItemType Directory -Path $startMenu -Force | Out-Null }
 
 # Clean up legacy shortcut names if present so Desktop / Start Menu stay tidy
-$legacyDirs = @($desktop, (Join-Path $programs 'Dev Epoch'), $startMenu)
+$legacyDirs = @($desktop, (Join-Path $programs 'Dev Epoch'), (Join-Path $programs 'AgentWeave'), $startMenu)
+$legacyNames = @(${legacyNames.map(psQuote).join(', ')})
 foreach ($ld in $legacyDirs) {
-  $oldLnk = Join-Path $ld ${psQuote(legacyShortcutName)}
-  if (Test-Path $oldLnk) { Remove-Item -LiteralPath $oldLnk -Force -ErrorAction SilentlyContinue }
+  foreach ($ln in $legacyNames) {
+    $oldLnk = Join-Path $ld $ln
+    if (Test-Path $oldLnk) { Remove-Item -LiteralPath $oldLnk -Force -ErrorAction SilentlyContinue }
+  }
 }
 
 $targets = @(
@@ -51,7 +54,7 @@ foreach ($lnkPath in $targets) {
   $sc.TargetPath = ${psQuote(targetExe)}
   $sc.Arguments = ${psQuote(targetArgs)}
   $sc.WorkingDirectory = ${psQuote(rootDir)}
-  $sc.Description = 'AgentWeave · 多模型编织桌面工作台'
+  $sc.Description = 'AgentSymphony · 多模型交响编排桌面工作台'
   if (Test-Path ${psQuote(iconFile)}) { $sc.IconLocation = ${psQuote(`${iconFile},0`)} }
   $sc.Save()
   Write-Output "CREATED (${useTauri ? 'Tauri-Rust' : 'Electron'}): $lnkPath"

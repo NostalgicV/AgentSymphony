@@ -16,7 +16,7 @@ const browser = await build({
 
 const js = browser.outputFiles.find(f => f.path.endsWith('.js')).text.replaceAll('</script', '<\\/script');
 const css = browser.outputFiles.find(f => f.path.endsWith('.css'))?.text || '';
-const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="epoch-token" content="__EPOCH_WORKBENCH_TOKEN__"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><title>AgentWeave · 多模型编织工作台</title><style>${css}</style></head><body><div id="root"></div><script type="module">${js}</script></body></html>`;
+const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="epoch-token" content="__EPOCH_WORKBENCH_TOKEN__"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><title>AgentSymphony · 多模型交响编排工作台</title><style>${css}</style></head><body><div id="root"></div><script type="module">${js}</script></body></html>`;
 await writeFile(new URL('../dist/workbench.html', import.meta.url), html);
 
 await build({

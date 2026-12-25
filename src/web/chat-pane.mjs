@@ -3208,8 +3208,8 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
           !displayMessages.length && !delegationsPlacement.unmatched.length
             ? h('div', { className: 'wb-chat-empty-hero' },
                 h('div', { className: 'wb-empty-mark' },
-                  h('img', { src: BRAND_ICON_DATA_URL, alt: 'AgentWeave', className: 'wb-brand-icon-img', draggable: false })),
-                h('h2', null, conv?.title && conv.title !== '新对话' ? conv.title : 'AgentWeave · 开始新的编织对话'),
+                  h('img', { src: BRAND_ICON_DATA_URL, alt: 'AgentSymphony', className: 'wb-brand-icon-img', draggable: false })),
+                h('h2', null, conv?.title && conv.title !== '新对话' ? conv.title : 'AgentSymphony · 开始新的交响协作'),
                 h('p', null, conv?.cwd || '输入问题、使用 @ 引用文件、/ 插入模板、# 借用专精，或在顶栏随时热插拔模型'))
             : h('div', { className: 'wb-thread-column' },
                 (() => {

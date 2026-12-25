@@ -44,7 +44,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
       return invoke('save_markdown_file', payload);
     },
     notify: (title, body) => invoke('notify_user', {
-      title: String(title || 'AgentWeave'),
+      title: String(title || 'AgentSymphony'),
       body: String(body || ''),
     }),
   };
@@ -283,7 +283,7 @@ fn main() {
         .setup(move |app| {
             let mut win_builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::External(gateway_url.clone()))
-                    .title("AgentWeave")
+                    .title("AgentSymphony")
                     .inner_size(bounds.width, bounds.height)
                     .min_inner_size(960.0, 620.0)
                     .additional_browser_args("--proxy-bypass-list=127.0.0.1;localhost")

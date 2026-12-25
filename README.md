@@ -1,12 +1,10 @@
 <p align="center">
-  <img src="assets/icon.png" width="96" height="96" alt="AgentWeave Logo" />
+  <img src="assets/agentsymphony-banner.png" width="440" alt="AgentSymphony Logo" />
 </p>
 
-<h1 align="center">AgentWeave</h1>
-
 <p align="center">
-  <strong>Weave Models. Ship Faster.</strong><br/>
-  即插即用的多模型编织桌面工作台 · Local-First Rust (Tauri v2) Multi-Model AI Coding &amp; Orchestration Workbench
+  <strong>Conduct Models. Ship in Harmony.</strong><br/>
+  即插即用的多模型交响编排桌面工作台 · Local-First Rust (Tauri v2) Multi-Model AI Coding &amp; Orchestration Workbench
 </p>
 
 <p align="center">
@@ -18,7 +16,7 @@
 
 ---
 
-**AgentWeave** 是一款基于 **纯 Rust 单体后端（Tauri v2 + Axum + SQLite WAL）** 与 **React 19** 构建的本地优先（Local-First）多模型 AI 工程与编排桌面工作台。
+**AgentSymphony** 是一款基于 **纯 Rust 单体后端（Tauri v2 + Axum + SQLite WAL）** 与 **React 19** 构建的本地优先（Local-First）多模型 AI 工程与编排桌面工作台。
 
 它打破了“一个对话绑定一个模型、普通对话与编排器割裂”的限制，原生整合 **Antigravity CLI（Gemini ACP）**、**Codex CLI（ChatGPT 订阅）**、**OpenAI / Responses / Anthropic API** 与 **WorkBuddy**，零常驻 Node.js 后台进程，单二进制内嵌 HTTP/WS 网关、内置 MCP 服务与本地 WebView2 桌面壳。
 
@@ -47,7 +45,7 @@
 ## 技术架构
 
 ```text
-AgentWeave Desktop (Pure Rust · Tauri v2)
+AgentSymphony Desktop (Pure Rust · Tauri v2)
 ├── rust/src-tauri              # WebView2 桌面壳、原生文件/目录/通知 IPC、内嵌网关启动
 ├── rust/crates/epoch-server    # Axum HTTP REST + WebSocket 实时事件总线与会话路由
 ├── rust/crates/epoch-providers # Antigravity ACP / Codex CLI / OpenAI·Responses·Anthropic / WorkBuddy / MCP 池

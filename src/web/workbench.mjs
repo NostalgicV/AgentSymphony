@@ -136,7 +136,7 @@ function NavArrowIcon({ dir = 'back' }) {
 function BrandGlyph() {
   return h('img', {
     src: BRAND_ICON_DATA_URL,
-    alt: 'AgentWeave',
+    alt: 'AgentSymphony',
     className: 'wb-brand-icon-img',
     draggable: false,
   });
@@ -2144,8 +2144,8 @@ export function WorkbenchShell() {
         h('div', { className: 'wb-brand' },
           h('span', { className: 'epoch-mark' }, h(BrandGlyph)),
           h('div', { className: 'wb-brand-text' },
-            h('strong', null, 'AgentWeave'),
-            h('span', { className: 'wb-brand-sub' }, 'Weave Models. Ship Faster.')))),
+            h('strong', null, 'AgentSymphony'),
+            h('span', { className: 'wb-brand-sub' }, 'Conduct Models. Ship in Harmony.')))),
       h('button', { className: 'wb-btn wb-btn-primary wb-new-chat-btn', onClick: () => openNewChatFor('') }, '+ 新建对话'),
       h('div', { className: 'wb-side-search-wrap' },
         h('input', {
