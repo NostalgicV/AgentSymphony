@@ -1,0 +1,31 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+rust/target/
+*.old.*.exe
+
+# Local Databases & User State
+*.db
+*.db-wal
+*.db-shm
+
+# Temp & Local Preview
+.tmp/
+.preview-data/
+*.tmp
+*.bak
+*.log
+.env
+.env.*
+
+# Personal Scratch Directories
+vibe/
+日常/
+
+# Test Screenshots
+artifacts/*.png
+artifacts/*.jpg
+
+# OS Metadata
+.DS_Store
+Thumbs.db

@@ -1,0 +1,108 @@
+{
+  "checkedAt": "2026-12-12T07:58:31.821Z",
+  "bin": "C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe",
+  "version": {
+    "status": 0,
+    "error": null,
+    "stdout": "1.5.29",
+    "stderr": ""
+  },
+  "acpHelp": {
+    "status": 0,
+    "error": null,
+    "stdout": "",
+    "stderr": "Usage: agy.exe acp [flags]\n\nStart the Agent Client Protocol (ACP) stdio server\n\nFlags:\n  --add-dir                         Add a directory to the workspace (repeatable) (default [])\n  --agent                           Agent for the ACP session\n  --app-data-dir                    Path where application data is stored (default antigravity-cli)\n  --app_data_dir                    Path where application data is stored (default antigravity-cli)\n  --cli_dir_name                    Subdirectory under app_data_dir for CLI settings and logs\n  --cli_log_file                    Override ACP log file path\n  --cloud_code_endpoint             CCPA API URL (default https://daily-cloudcode-pa.googleapis.com)\n  --dangerously-skip-permissions    Auto-approve all tool permission requests\n  --disable-telemetry               If true, disable telemetry\n  --disable_telemetry               If true, disable telemetry\n  --gemini-dir                      Path where Gemini files are stored (default .gemini)\n  --gemini_dir                      Path where Gemini files are stored (default .gemini)\n  -h                                Show help\n  --help                            Show help\n  --ide-mcp-port                    Port for host IDE tools MCP server (requires 'nc' in $PATH) (default 0)\n  --ide_mcp_port                    Port for host IDE tools MCP server (requires 'nc' in $PATH) (default 0)\n  --include-default-customizations  Include default customizations (default true)\n  --is_google3_workspace            Whether running in Google environment\n  --is_google_internal              Deprecated: use is_google3_workspace\n  --log-file                        Override ACP log file path\n  --login                           Log in with Google interactively, then exit (ACP terminal auth)\n  --override_user_agent_name        Override user agent name for HTTP requests\n  --process-per-session             Serve each session from an isolated worker process\n  --sandbox                         Run in a sandb"
+  },
+  "acpInitialize": {
+    "ok": true,
+    "result": {
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "loadSession": true,
+        "load_session": true,
+        "promptCapabilities": {
+          "image": true,
+          "audio": true,
+          "embeddedContext": true
+        },
+        "sessionCapabilities": {
+          "resume": {},
+          "close": {},
+          "load": {},
+          "list": {},
+          "additionalDirectories": {},
+          "fork": {}
+        },
+        "session_capabilities": {
+          "resume": {},
+          "close": {},
+          "load": {},
+          "list": {},
+          "additionalDirectories": {},
+          "fork": {}
+        },
+        "mcpCapabilities": {
+          "http": true
+        },
+        "mcp_capabilities": {
+          "http": true
+        },
+        "auth": {
+          "logout": {}
+        },
+        "_meta": {
+          "antigravity": {
+            "tier": true,
+            "systemPrompt": {
+              "append": true
+            },
+            "autoReview": true
+          }
+        }
+      },
+      "agentInfo": {
+        "name": "Antigravity ACP Server",
+        "version": "1.5.29"
+      },
+      "authMethods": [
+        {
+          "id": "oauth-personal",
+          "name": "Continue with Google",
+          "description": "Log in with your Google account"
+        },
+        {
+          "id": "gemini-api-key",
+          "name": "Gemini API key",
+          "description": "Use an API key with Gemini Developer API"
+        },
+        {
+          "id": "agent-platform",
+          "name": "Gemini Enterprise Agent Platform",
+          "description": "Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"
+        }
+      ]
+    }
+  },
+  "readOnlyChecks": {
+    "session/list": {
+      "ok": true,
+      "keys": [
+        "sessions"
+      ],
+      "sampleCount": 0,
+      "rawPreview": "{\"sessions\":[]}"
+    },
+    "unstable_listSessions": {
+      "ok": true,
+      "keys": [
+        "sessions"
+      ],
+      "sampleCount": 0,
+      "rawPreview": "{\"sessions\":[]}"
+    }
+  },
+  "cliConfigDirExists": false,
+  "stderr": "",
+  "mutations": "not performed",
+  "notifications": []
+}

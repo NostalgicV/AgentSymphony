@@ -1,0 +1,44 @@
+{
+  "name": "dev-epoch-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.mjs",
+  "description": "Dev Epoch · Antigravity Studio — 多引擎 AI 编排与本地开发迭代桌面工作台（Antigravity ACP / Codex CLI / OpenAI & Anthropic 中转站 / WorkBuddy）",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "probe:agy": "node scripts/probe-agy.mjs",
+    "build": "node scripts/build.mjs",
+    "start": "node dist/server.mjs",
+    "start:demo": "node dist/server.mjs --demo",
+    "desktop": "electron electron/main.mjs",
+    "desktop:demo": "electron electron/main.mjs --demo",
+    "rust:test": "node scripts/cargo-run.mjs test",
+    "rust:build": "node scripts/cargo-run.mjs build --release",
+    "desktop:rust": "node scripts/cargo-run.mjs run --release --bin dev-epoch-workbench-tauri",
+    "desktop:rust:demo": "node scripts/cargo-run.mjs run --release --bin dev-epoch-workbench-tauri -- --demo",
+    "server:rust": "node scripts/cargo-run.mjs run --release --bin epoch-server",
+    "icon": "node scripts/make-icon.mjs",
+    "install:shortcuts": "node scripts/install-shortcuts.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:acp": "node --test test/acp-runtime.test.mjs",
+    "test:orch": "node --test test/orchestrator.test.mjs",
+    "test:ui": "node test/ui.mjs",
+    "check": "node scripts/build.mjs && node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.18.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.0.0",
+    "electron": "^45.7.0",
+    "esbuild": "^0.25.0"
+  }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "epoch-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+dirs.workspace = true
+epoch-core = { path = "../epoch-core" }
+epoch-orch = { path = "../epoch-orch" }
+epoch-providers = { path = "../epoch-providers" }
+futures-util.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true

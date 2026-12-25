@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Allow local 127.0.0.1 Dev Epoch gateway to invoke native desktop commands","remote":{"urls":["http://127.0.0.1:*/*","http://localhost:*/*"]},"local":true,"windows":["main"],"permissions":["core:default"]}}
