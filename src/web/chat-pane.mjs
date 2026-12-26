@@ -456,6 +456,10 @@ function describeTool(tc) {
     const rid = unwrapArgStr(obj?.runId || '');
     return { category: 'other', groupLabel: '等待委派', shortVerb: '等待', detail: rid || '专精任务' };
   }
+  if (lower === 'wait_delegations') {
+    const ids = Array.isArray(obj?.runIds) ? obj.runIds.filter(Boolean) : [];
+    return { category: 'other', groupLabel: '等待并行委派', shortVerb: '等待', detail: ids.length ? `${ids.length} 个并行任务` : '多个专精任务' };
+  }
   if (lower === 'update_acceptance_checklist') {
     const count = Array.isArray(obj?.items) ? obj.items.length : 0;
     return { category: 'other', groupLabel: '更新验收', shortVerb: '更新', detail: count ? `验收清单（${count} 项）` : '验收清单' };
@@ -947,7 +951,8 @@ function ApprovalCard({ item, onApprove }) {
   const [showRaw, setShowRaw] = React.useState(false);
   const obj = parseInputObj(item.detail);
   const kindKey = String(item.kind || 'tool').toLowerCase();
-  const kindLabel = APPROVAL_KIND_LABELS[kindKey] || item.kind || '工具调用';
+  const isMcpCall = Boolean((obj?.ServerName || obj?.serverName) && (obj?.ToolName || obj?.toolName));
+  const kindLabel = isMcpCall ? 'MCP 工具' : (APPROVAL_KIND_LABELS[kindKey] || item.kind || '工具调用');
   const summaryFromObj = unwrapArgStr(obj?.toolSummary || obj?.summary || '');
   const commandText = unwrapArgStr(obj?.CommandLine || obj?.command || '');
   const targetPath = unwrapArgStr(obj?.Path || obj?.path || obj?.TargetFile || '');
@@ -3286,26 +3291,34 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
                     const addedList = Array.isArray(msg.addedSpecialists) ? msg.addedSpecialists : [];
                     const removedList = Array.isArray(msg.removedSpecialists) ? msg.removedSpecialists : [];
                     const activeList = Array.isArray(msg.activeSpecialists) ? msg.activeSpecialists : [];
+                    const addedMcps = Array.isArray(msg.addedMcps) ? msg.addedMcps : [];
+                    const removedMcps = Array.isArray(msg.removedMcps) ? msg.removedMcps : [];
+                    const activeMcps = Array.isArray(msg.activeMcps) ? msg.activeMcps : [];
+                    const hasActiveMcp = activeMcps.length > 0;
+                    const pillTone = (isOff && !hasActiveMcp) ? 'is-off' : 'is-on';
                     const tipLines = [
                       msg.fromLabel && msg.toLabel ? `装配变更：${msg.fromLabel} → ${msg.toLabel}` : '',
                       addedList.length ? `新增专精：${addedList.join('、')}` : '',
                       removedList.length ? `移除专精：${removedList.join('、')}` : '',
                       !isOff && activeList.length ? `当前生效专精：${activeList.join('、')}` : '',
+                      addedMcps.length ? `挂载 MCP：${addedMcps.join('、')}` : '',
+                      removedMcps.length ? `卸载 MCP：${removedMcps.join('、')}` : '',
+                      activeMcps.length ? `当前外部 MCP：${activeMcps.join('、')}` : '',
                       !isOff && msg.delegationMode ? `协作策略：${msg.delegationMode === 'hybrid' ? '混合直做' : '严格委派'}` : '',
                       msg.hubLabel ? `主脑切换：${msg.hubLabel}` : '',
                     ].filter(Boolean).join('\n');
                     return h('div', {
                       key: msgKey,
-                      className: `wb-relay-divider wb-asm-divider ${isOff ? 'is-off' : 'is-on'}`,
+                      className: `wb-relay-divider wb-asm-divider ${pillTone}`,
                       'data-assembly-divider': msgKey,
                       role: 'separator',
                     },
                     h('span', { className: 'wb-relay-divider-line wb-asm-divider-line' }),
                     h('span', {
-                      className: `wb-relay-divider-pill wb-asm-divider-pill ${isOff ? 'is-off' : 'is-on'}`,
+                      className: `wb-relay-divider-pill wb-asm-divider-pill ${pillTone}`,
                       title: tipLines || msg.text,
                     },
-                    h('span', { className: `wb-asm-divider-dot ${isOff ? 'is-off' : 'is-on'}`, 'aria-hidden': true }),
+                    h('span', { className: `wb-asm-divider-dot ${pillTone}`, 'aria-hidden': true }),
                     h('span', { className: 'wb-asm-divider-text' }, msg.text || '已更新对话模型装配'),
                     timeStr ? h('span', { className: 'wb-asm-divider-time' }, timeStr) : null),
                     h('span', { className: 'wb-relay-divider-line wb-asm-divider-line' }));

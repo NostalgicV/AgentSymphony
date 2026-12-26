@@ -403,6 +403,9 @@ pub(crate) fn inject_assembly_dividers(messages: Vec<Value>, history: &[Value]) 
             "addedSpecialists": ev.get("addedSpecialists").cloned().unwrap_or_else(|| json!([])),
             "removedSpecialists": ev.get("removedSpecialists").cloned().unwrap_or_else(|| json!([])),
             "activeSpecialists": ev.get("activeSpecialists").cloned().unwrap_or_else(|| json!([])),
+            "addedMcps": ev.get("addedMcps").cloned().unwrap_or_else(|| json!([])),
+            "removedMcps": ev.get("removedMcps").cloned().unwrap_or_else(|| json!([])),
+            "activeMcps": ev.get("activeMcps").cloned().unwrap_or_else(|| json!([])),
             "delegationMode": ev.get("delegationMode").cloned().unwrap_or_else(|| json!("")),
             "allowWrite": ev.get("allowWrite").cloned().unwrap_or_else(|| json!(true)),
             "hubLabel": ev.get("hubLabel").cloned().unwrap_or_else(|| json!("")),
@@ -880,12 +883,14 @@ pub async fn handle_get_conversation(
     conv["orchestratorId"] = json!(orch_id);
     conv["assembly"] = json!(eff_asm.assembly);
     conv["effectiveSpecialists"] = json!(eff_asm.specialists);
+    conv["effectiveMcpServerIds"] = json!(eff_asm.mcp_server_ids);
     conv["assemblyMeta"] = json!({
         "presetName": eff_asm.preset_name,
         "allowWrite": eff_asm.allow_write,
         "delegationMode": eff_asm.delegation_mode,
         "requireReviewStep": eff_asm.require_review_step,
-        "specialistCount": eff_asm.specialists.len()
+        "specialistCount": eff_asm.specialists.len(),
+        "mcpCount": eff_asm.mcp_server_ids.len()
     });
 
     if let Some(orch) = store.get("orchestrators").and_then(|o| o.get(&orch_id)) {
@@ -1887,10 +1892,18 @@ pub async fn handle_session_fork(
     };
 
     let (parent_prov, _, _) = parse_session_key(&parent_id);
+    let parent_eff_asm = resolve_effective_assembly(&store_snap, &parent_id);
     let (child_id, fork_mode) = if parent_prov == "agy" && !state.runtime.demo_mode {
         match state
             .runtime
-            .fork_agy_native(&parent_id, &name, orch_enabled, &project)
+            .fork_agy_native(
+                &parent_id,
+                &name,
+                orch_enabled,
+                &project,
+                &parent_eff_asm.mcp_server_ids,
+                &store_snap,
+            )
             .await
         {
             Ok(cid) => (cid, "native"),
@@ -1959,10 +1972,18 @@ pub async fn handle_session_fork(
         if !store.get("sessionPrefs").map(|v| v.is_object()).unwrap_or(false) {
             store["sessionPrefs"] = json!({});
         }
-        let inherited_asm = if orch_enabled {
-            Some(extract_session_assembly(store, &parent_id))
-        } else {
-            None
+        let inherited_asm = {
+            let parent_asm = extract_session_assembly(store, &parent_id);
+            if orch_enabled {
+                Some(parent_asm)
+            } else if !parent_asm.mcp_server_ids.is_empty() {
+                Some(normalize_assembly_input(
+                    &json!({ "mode": "off", "mcpServerIds": parent_asm.mcp_server_ids }),
+                    None,
+                ))
+            } else {
+                None
+            }
         };
         let mut binding = json!({
             "ref": { "provider": prov, "hostId": host, "nativeId": nid },
@@ -3095,11 +3116,16 @@ pub(crate) async fn delegate_task_core(
     let agent_id = body.get("agentId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let brief = body.get("brief").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let new_session = body.get("newSession").and_then(|v| v.as_bool()).unwrap_or(false);
-    let wait_timeout_ms = body
-        .get("waitTimeoutMs")
-        .and_then(|v| v.as_u64())
-        .filter(|&n| n > 0)
-        .unwrap_or(115_000);
+    let wait_timeout_ms = if body.get("async").and_then(|v| v.as_bool()) == Some(false) {
+        body.get("waitTimeoutMs")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+            .unwrap_or(115_000)
+    } else {
+        body.get("waitTimeoutMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1_500)
+    };
     let depth = body.get("depth").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
     check_delegation_guard(depth, None, &agent_id)?;
 
@@ -3726,18 +3752,24 @@ pub(crate) async fn delegate_task_core(
         },
     );
 
-    // Wait up to wait_timeout_ms for synchronous completion before returning `running`
-    let waited = tokio::time::timeout(Duration::from_millis(wait_timeout_ms), async {
-        loop {
-            if let Some(done) = rx.borrow().clone() {
-                return done;
+    // Wait briefly (default 1.5s) for instant completion; otherwise return `running`
+    // immediately so sibling parallel `delegate_task` calls launch concurrently without blocking.
+    let waited = if wait_timeout_ms == 0 {
+        Err(())
+    } else {
+        tokio::time::timeout(Duration::from_millis(wait_timeout_ms), async {
+            loop {
+                if let Some(done) = rx.borrow().clone() {
+                    return done;
+                }
+                if rx.changed().await.is_err() {
+                    return json!({ "status": "cancelled", "runId": run_id });
+                }
             }
-            if rx.changed().await.is_err() {
-                return json!({ "status": "cancelled", "runId": run_id });
-            }
-        }
-    })
-    .await;
+        })
+        .await
+        .map_err(|_| ())
+    };
 
     match waited {
         Ok(done_val) => Ok(done_val),
@@ -3745,9 +3777,35 @@ pub(crate) async fn delegate_task_core(
             "status": "running",
             "runId": run_id,
             "childSessionId": child_session_id,
-            "message": "专精任务仍在执行中，请调用 wait_delegation(runId) 继续等待，切勿重复派单"
+            "message": "专精任务已在后台启动（支持并行派单）。如有其他并行任务请立即继续派发；全部派发后调用 wait_delegations(runIds=[...]) 批量等待（或单个任务调 wait_delegation(runId)），切勿重复派单。"
         })),
     }
+}
+
+async fn resolve_delegation_wait_snapshot(state: &Arc<AppState>, run_id: &str) -> Value {
+    let live_done = state
+        .delegation_runs
+        .lock()
+        .await
+        .get(run_id)
+        .and_then(|d| d.rx.borrow().clone());
+    if let Some(done) = live_done {
+        return done;
+    }
+    let still_live = state.delegation_runs.lock().await.contains_key(run_id);
+    if still_live {
+        return json!({
+            "status": "running",
+            "runId": run_id,
+            "message": "专精任务仍在执行中"
+        });
+    }
+    let store = state.store.read_fresh_snapshot().unwrap_or_else(|_| json!({}));
+    store
+        .get("delegations")
+        .and_then(|m| m.get(run_id))
+        .cloned()
+        .unwrap_or_else(|| json!({ "status": "not_found", "runId": run_id, "error": "未找到委派记录" }))
 }
 
 pub async fn handle_internal_wait_delegation(
@@ -3758,12 +3816,88 @@ pub async fn handle_internal_wait_delegation(
     if let Err(resp) = check_api_auth(&headers, &state.token) {
         return resp;
     }
-    let run_id = body.get("runId").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let wait_timeout_ms = body
         .get("waitTimeoutMs")
         .and_then(|v| v.as_u64())
         .filter(|&n| n > 0)
         .unwrap_or(115_000);
+
+    // Batch concurrent wait mode (`runIds`)
+    if let Some(arr) = body.get("runIds").and_then(|v| v.as_array()) {
+        let mut seen = HashSet::new();
+        let run_ids: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+            .take(12)
+            .collect();
+        if run_ids.is_empty() {
+            return bad_req("runIds 不能为空");
+        }
+        let wait_any = body.get("waitMode").and_then(|v| v.as_str()) == Some("any");
+
+        let mut live_rxs: Vec<(String, watch::Receiver<Option<Value>>)> = Vec::new();
+        {
+            let guard = state.delegation_runs.lock().await;
+            for rid in &run_ids {
+                if let Some(d) = guard.get(rid) {
+                    if d.rx.borrow().is_none() {
+                        live_rxs.push((rid.clone(), d.rx.clone()));
+                    }
+                }
+            }
+        }
+
+        if !live_rxs.is_empty() {
+            let mut join_set = tokio::task::JoinSet::new();
+            for (rid, mut rx) in live_rxs {
+                join_set.spawn(async move {
+                    loop {
+                        if let Some(done) = rx.borrow().clone() {
+                            return (rid, done);
+                        }
+                        if rx.changed().await.is_err() {
+                            return (rid, json!({ "status": "cancelled" }));
+                        }
+                    }
+                });
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(wait_timeout_ms), async {
+                if wait_any {
+                    let _ = join_set.join_next().await;
+                } else {
+                    while join_set.join_next().await.is_some() {}
+                }
+            })
+            .await;
+            join_set.abort_all();
+        }
+
+        let mut results = Vec::with_capacity(run_ids.len());
+        let mut pending_run_ids = Vec::new();
+        for rid in &run_ids {
+            let item = resolve_delegation_wait_snapshot(&state, rid).await;
+            if item.get("status").and_then(|v| v.as_str()) == Some("running") {
+                pending_run_ids.push(rid.clone());
+            }
+            results.push(item);
+        }
+        let all_done = pending_run_ids.is_empty();
+        return Json(json!({
+            "status": if all_done { "completed" } else { "running" },
+            "allDone": all_done,
+            "pendingRunIds": pending_run_ids,
+            "results": results,
+            "message": if all_done {
+                "全部并行专精任务已结束"
+            } else {
+                "仍有部分专精任务在执行中，可再次调用 wait_delegations(runIds=pendingRunIds) 继续等待"
+            }
+        }))
+        .into_response();
+    }
+
+    let run_id = body.get("runId").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
     let live_rx = state
         .delegation_runs

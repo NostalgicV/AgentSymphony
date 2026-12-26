@@ -918,5 +918,193 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gate_off.status(), StatusCode::BAD_REQUEST);
+
+        // 7. Register an external MCP server and mount it directly in single-model (`off`) mode
+        let mcp_add = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/mcp-server")
+                    .header("host", "127.0.0.1:4190")
+                    .header("x-epoch-token", "asm-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "SLS Log",
+                            "transport": "stdio",
+                            "command": "node",
+                            "args": ["sls.js"],
+                            "env": { "SLS_KEY": "k-123" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_add.status(), StatusCode::OK);
+        let mcp_json: Value = serde_json::from_slice(&to_bytes(mcp_add.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let mcp_id = mcp_json["server"]["id"].as_str().unwrap().to_string();
+
+        let solo_mcp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/session/assembly")
+                    .header("host", "127.0.0.1:4190")
+                    .header("x-epoch-token", "asm-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "sessionId": sid,
+                            "assembly": { "mode": "off", "mcpServerIds": [mcp_id] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(solo_mcp.status(), StatusCode::OK);
+        let solo_mcp_json: Value = serde_json::from_slice(&to_bytes(solo_mcp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(solo_mcp_json["orchestratorEnabled"], false);
+        assert_eq!(solo_mcp_json["effectiveMcpServerIds"], json!([mcp_id]));
+
+        let conv_after_mcp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/conversation?id={sid}"))
+                    .header("host", "127.0.0.1:4190")
+                    .header("x-epoch-token", "asm-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let conv_mcp: Value = serde_json::from_slice(&to_bytes(conv_after_mcp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(conv_mcp["effectiveMcpServerIds"], json!([mcp_id]));
+        let has_mcp_div = conv_mcp["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["kind"] == "assembly_divider" && m["text"].as_str().unwrap_or("").contains("SLS Log"));
+        assert!(has_mcp_div, "expected assembly_divider recording solo MCP mount");
+    }
+
+    #[tokio::test]
+    async fn wait_delegations_supports_batch_all_and_partial_snapshot() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("data")).unwrap();
+        let secrets = SecretsStore::new(&dir.path().join("data"));
+        let event_bus = ProviderEventBus::default();
+        let runtime = EpochRuntime::new(
+            dir.path().join("data"),
+            store.clone(),
+            secrets.clone(),
+            event_bus.clone(),
+            true,
+        );
+        let state = Arc::new(AppState {
+            token: "batch-tok".into(),
+            html: String::new(),
+            store,
+            secrets,
+            write_locks: WorkspaceWriteLocks::new(),
+            active_runs: ActiveRunRegistry::new(),
+            delegation_runs: Arc::new(Mutex::new(HashMap::new())),
+            specialist_sessions: Arc::new(Mutex::new(HashMap::new())),
+            event_bus,
+            runtime,
+            demo_mode: true,
+        });
+
+        let (tx1, rx1) = tokio::sync::watch::channel::<Option<Value>>(None);
+        let (tx2, rx2) = tokio::sync::watch::channel::<Option<Value>>(None);
+        let h1 = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = tx1.send(Some(json!({ "status": "completed", "runId": "r1", "summary": "dba ok" })));
+        });
+        let h2 = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let _ = tx2.send(Some(json!({ "status": "completed", "runId": "r2", "summary": "sls ok" })));
+        });
+        {
+            let mut runs = state.delegation_runs.lock().await;
+            runs.insert(
+                "r1".into(),
+                LiveDelegation {
+                    abort_handle: h1.abort_handle(),
+                    child_session_id: "c1".into(),
+                    caller_id: "p1".into(),
+                    agent_id: "a1".into(),
+                    cwd: String::new(),
+                    rx: rx1,
+                    tx: tokio::sync::watch::channel(None).0,
+                },
+            );
+            runs.insert(
+                "r2".into(),
+                LiveDelegation {
+                    abort_handle: h2.abort_handle(),
+                    child_session_id: "c2".into(),
+                    caller_id: "p1".into(),
+                    agent_id: "a2".into(),
+                    cwd: String::new(),
+                    rx: rx2,
+                    tx: tokio::sync::watch::channel(None).0,
+                },
+            );
+        }
+        let app = build_router(state);
+
+        // 1. Short wait with `waitMode: "any"` / short timeout returns completed r1 while r2 is still pending
+        let partial_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/internal/wait-delegation")
+                    .header("host", "127.0.0.1:4190")
+                    .header("x-epoch-token", "batch-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "runIds": ["r1", "r2"], "waitMode": "any", "waitTimeoutMs": 500 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial_resp.status(), StatusCode::OK);
+        let partial: Value = serde_json::from_slice(&to_bytes(partial_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(partial["allDone"], false);
+        assert_eq!(partial["results"][0]["status"], "completed");
+        assert_eq!(partial["results"][0]["summary"], "dba ok");
+        assert_eq!(partial["pendingRunIds"], json!(["r2"]));
+
+        // 2. Waiting `all` collects remaining r2 alongside already-done r1
+        let all_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/internal/wait-delegation")
+                    .header("host", "127.0.0.1:4190")
+                    .header("x-epoch-token", "batch-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "runIds": ["r1", "r2"], "waitMode": "all", "waitTimeoutMs": 2000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_resp.status(), StatusCode::OK);
+        let all_val: Value = serde_json::from_slice(&to_bytes(all_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(all_val["allDone"], true);
+        assert_eq!(all_val["status"], "completed");
+        assert_eq!(all_val["pendingRunIds"], json!([]));
+        assert_eq!(all_val["results"][1]["summary"], "sls ok");
     }
 }

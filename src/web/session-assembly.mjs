@@ -28,6 +28,9 @@ function deepCloneOverrides(raw) {
 
 function readCurrentAssembly(conv, binding) {
   const raw = conv?.assembly || binding?.assembly || null;
+  const fallbackMcps = Array.isArray(conv?.effectiveMcpServerIds)
+    ? conv.effectiveMcpServerIds.map(String)
+    : [];
   if (raw && typeof raw === 'object' && raw.mode) {
     return {
       mode: raw.mode === 'preset' || raw.mode === 'custom' ? raw.mode : 'off',
@@ -39,6 +42,7 @@ function readCurrentAssembly(conv, binding) {
         delegationMode: raw.policyOverride?.delegationMode || '',
         allowWrite: typeof raw.policyOverride?.allowWrite === 'boolean' ? raw.policyOverride.allowWrite : null,
       },
+      mcpServerIds: Array.isArray(raw.mcpServerIds) ? raw.mcpServerIds.map(String) : fallbackMcps,
     };
   }
   const orchId = String(conv?.orchestratorId || binding?.orchestratorId || '').trim();
@@ -52,6 +56,7 @@ function readCurrentAssembly(conv, binding) {
       disabledSpecialistIds: [],
       overrides: {},
       policyOverride: { delegationMode: '', allowWrite: null },
+      mcpServerIds: fallbackMcps,
     };
   }
   if (orchId) {
@@ -62,6 +67,7 @@ function readCurrentAssembly(conv, binding) {
       disabledSpecialistIds: [],
       overrides: {},
       policyOverride: { delegationMode: '', allowWrite: null },
+      mcpServerIds: fallbackMcps,
     };
   }
   return {
@@ -71,7 +77,16 @@ function readCurrentAssembly(conv, binding) {
     disabledSpecialistIds: [],
     overrides: {},
     policyOverride: { delegationMode: 'hybrid', allowWrite: true },
+    mcpServerIds: fallbackMcps,
   };
+}
+
+function sameIdSet(a, b) {
+  const sa = new Set((a || []).map(String));
+  const sb = new Set((b || []).map(String));
+  if (sa.size !== sb.size) return false;
+  for (const x of sa) if (!sb.has(x)) return false;
+  return true;
 }
 
 function readCurrentBrain(conv, sessionId) {
@@ -213,6 +228,12 @@ export function SessionAssemblyControl({
         || String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''))
       ))
   ), [orchestratorsMap]);
+  const mcpServersMap = storeData?.store?.mcpServers || {};
+  const allMcps = React.useMemo(() => (
+    Object.values(mcpServersMap)
+      .filter(s => s && s.id && s.enabled !== false)
+      .sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id), 'zh-CN'))
+  ), [mcpServersMap]);
 
   const savedAssembly = React.useMemo(() => readCurrentAssembly(conv, binding), [conv, binding]);
   const savedBrain = React.useMemo(() => readCurrentBrain(conv, sessionId), [conv, sessionId]);
@@ -317,6 +338,11 @@ export function SessionAssemblyControl({
 
   const brainIsReadonlyApi = draftBrain.engine === 'openai';
   const showReadonlyHint = brainIsReadonlyApi && !hasActiveWriteSpecialist;
+  const draftMcpIds = React.useMemo(
+    () => (draftAsm.mcpServerIds || []).filter(id => Boolean(mcpServersMap[id] && mcpServersMap[id].enabled !== false)),
+    [draftAsm.mcpServerIds, mcpServersMap],
+  );
+  const mcpChanged = !sameIdSet(draftMcpIds, savedAssembly.mcpServerIds);
 
   const brainChanged = (
     draftBrain.engine !== savedBrain.engine
@@ -406,6 +432,15 @@ export function SessionAssemblyControl({
     });
   };
 
+  const toggleMcpServer = mcpId => {
+    setDraftAsm(old => {
+      const list = new Set(old.mcpServerIds || []);
+      if (list.has(mcpId)) list.delete(mcpId);
+      else list.add(mcpId);
+      return { ...old, mcpServerIds: [...list] };
+    });
+  };
+
   const updateSpecialistOverride = (agentId, patch) => {
     setDraftAsm(old => {
       const nextOv = { ...(old.overrides || {}) };
@@ -426,6 +461,7 @@ export function SessionAssemblyControl({
       disabledSpecialistIds: asm.mode === 'preset' ? (asm.disabledSpecialistIds || []) : [],
       overrides: asm.mode === 'off' ? {} : cleanOverridesForPayload(asm.overrides),
       policyOverride: asm.mode === 'off' ? {} : policyOverride,
+      mcpServerIds: (asm.mcpServerIds || []).filter(id => Boolean(mcpServersMap[id] && mcpServersMap[id].enabled !== false)),
     };
   };
 
@@ -449,6 +485,8 @@ export function SessionAssemblyControl({
       }
       const res = await bridge.post('/session/assembly', payload);
       const specCnt = Array.isArray(res?.effectiveSpecialists) ? res.effectiveSpecialists.length : 0;
+      const mcpCnt = Array.isArray(res?.effectiveMcpServerIds) ? res.effectiveMcpServerIds.length : 0;
+      const mcpSuffix = mcpCnt > 0 ? ` · ${mcpCnt} 个外部 MCP` : '';
       const brainLabel = formatHubTargetLabel({
         engine: draftBrain.engine,
         providerId: draftBrain.providerId,
@@ -457,13 +495,19 @@ export function SessionAssemblyControl({
       });
       let noticeText = '';
       if (targetAsm.mode === 'off') {
-        noticeText = brainChanged
-          ? `已卸载专精并切换为 ${brainLabel}（单模型直做）`
-          : '已切换为单模型直做模式（已卸载全部专精）';
+        if (savedAssembly.mode === 'off' && !brainChanged && mcpChanged) {
+          noticeText = mcpCnt > 0
+            ? `已更新外部 MCP（当前挂载 ${mcpCnt} 个，下条消息生效）`
+            : '已卸载全部外部 MCP';
+        } else {
+          noticeText = brainChanged
+            ? `已卸载专精并切换为 ${brainLabel}（单模型直做${mcpSuffix}）`
+            : `已切换为单模型直做模式（已卸载全部专精${mcpSuffix}）`;
+        }
       } else if (brainChanged) {
-        noticeText = `已更新主脑为 ${brainLabel}，并装配 ${specCnt} 个专精`;
+        noticeText = `已更新主脑为 ${brainLabel}，并装配 ${specCnt} 个专精${mcpSuffix}`;
       } else {
-        noticeText = `已更新对话装配（当前 ${specCnt} 个生效专精）`;
+        noticeText = `已更新对话装配（当前 ${specCnt} 个生效专精${mcpSuffix}）`;
       }
       if (!keepOpen) setOpen(false);
       await onApplied?.({ noticeText, response: res });
@@ -506,6 +550,9 @@ export function SessionAssemblyControl({
   const activeSpecCount = Array.isArray(conv?.effectiveSpecialists)
     ? conv.effectiveSpecialists.length
     : (savedAssembly.mode === 'off' ? 0 : previewActiveSpecialistIds.length);
+  const activeMcpCount = Array.isArray(conv?.effectiveMcpServerIds)
+    ? conv.effectiveMcpServerIds.length
+    : savedAssembly.mcpServerIds.filter(id => Boolean(mcpServersMap[id] && mcpServersMap[id].enabled !== false)).length;
   const activePreset = savedAssembly.mode === 'preset' && savedAssembly.presetId
     ? (orchestratorsMap[savedAssembly.presetId] || conv?.orchestrator || null)
     : null;
@@ -523,18 +570,20 @@ export function SessionAssemblyControl({
       ? (providers.find(p => p.id === savedBrain.providerId)?.name || 'API')
       : 'Gemini';
 
+  const mcpPillSuffix = activeMcpCount > 0 ? ` · ${activeMcpCount} MCP` : '';
   const triggerLabel = savedAssembly.mode === 'preset'
-    ? `${activePreset?.name || '编排器'} · ${activeSpecCount} 专精${isPresetTuned ? '*' : ''}`
+    ? `${activePreset?.name || '编排器'} · ${activeSpecCount} 专精${isPresetTuned ? '*' : ''}${mcpPillSuffix}`
     : savedAssembly.mode === 'custom'
-      ? `自装 · ${activeSpecCount} 专精`
-      : `${savedBrainShort} · 单模型`;
+      ? `自装 · ${activeSpecCount} 专精${mcpPillSuffix}`
+      : `${savedBrainShort} · 单模型${mcpPillSuffix}`;
 
   const triggerTitle = [
     `主脑：${formatHubTargetLabel({ engine: savedBrain.engine, providerId: savedBrain.providerId, model: savedBrain.model, providers })}`,
     `本地权限：${savedBrain.engine === 'openai' ? '只读工作区 + MCP' : '可读写工作区'}`,
     savedAssembly.mode === 'off'
-      ? '装配模式：单模型直做（点击随时装配专精或更换主脑）'
+      ? '装配模式：单模型直做（点击随时装配专精或外部 MCP）'
       : `装配模式：${savedAssembly.mode === 'preset' ? `预设「${activePreset?.name || ''}」` : '自由装配'}（${activeSpecCount} 个专精生效，点击随时调整）`,
+    activeMcpCount > 0 ? `外部 MCP：已直挂 ${activeMcpCount} 个服务` : '外部 MCP：未挂载',
   ].join('\n');
 
   const extraAgentsForPreset = React.useMemo(() => {
@@ -553,7 +602,7 @@ export function SessionAssemblyControl({
   return h('div', { className: 'wb-export-wrap wb-asm-wrap', ref: wrapRef },
     h('button', {
       type: 'button',
-      className: `wb-status-pill wb-asm-trigger ${savedAssembly.mode !== 'off' ? 'is-assembled' : 'is-solo'} ${intensityMeta ? intensityMeta.cls : ''} ${open ? 'active' : ''}`,
+      className: `wb-status-pill wb-asm-trigger ${(savedAssembly.mode !== 'off' || activeMcpCount > 0) ? 'is-assembled' : 'is-solo'} ${activeMcpCount > 0 ? 'has-mcp' : ''} ${intensityMeta ? intensityMeta.cls : ''} ${open ? 'active' : ''}`,
       'data-hub-badge': '1',
       'data-switch-hub-btn': '1',
       'data-assembly-trigger': '1',
@@ -574,7 +623,7 @@ export function SessionAssemblyControl({
     h('div', { className: 'wb-asm-head' },
       h('div', { className: 'wb-asm-head-l' },
         h('strong', null, '对话模型装配台'),
-        h('span', { className: 'wb-asm-sub' }, '主脑与专精随时热插拔 · 不新建会话')),
+        h('span', { className: 'wb-asm-sub' }, '主脑、专精与外部 MCP 随时热插拔 · 不新建会话')),
       onOpenOrchestrator ? h('button', {
         type: 'button',
         className: 'wb-link-btn',
@@ -843,7 +892,53 @@ export function SessionAssemblyControl({
                         disabled: !presetName.trim() || savingPreset,
                         onClick: () => void handleSaveAsPreset(),
                       }, savingPreset ? '保存中…' : '保存为编排器'))))
-          : null)),
+          : null),
+
+      // Section 3: Pluggable External MCP Rack (works in solo, preset, and custom modes)
+      h('section', { className: 'wb-asm-sec', 'data-assembly-mcp-section': '1' },
+        h('div', { className: 'wb-asm-sec-head' },
+          h('span', { className: 'wb-asm-sec-title' }, '外部 MCP 工具'),
+          h('div', { className: 'wb-asm-sec-head-r' },
+            draftMcpIds.length > 0 ? h('button', {
+              type: 'button',
+              className: 'wb-link-btn',
+              onClick: () => setDraftAsm(old => ({ ...old, mcpServerIds: [] })),
+            }, '清空') : null,
+            h('span', { className: 'wb-asm-sec-meta' },
+              allMcps.length ? `已挂载 ${draftMcpIds.length} / ${allMcps.length}` : '暂无配置'))),
+        allMcps.length
+          ? h('div', { className: 'wb-asm-mcp-list' },
+              allMcps.map(srv => {
+                const checked = (draftAsm.mcpServerIds || []).includes(srv.id);
+                const tp = String(srv.transport || 'stdio').toUpperCase();
+                const tip = [
+                  srv.name || srv.id,
+                  srv.description || '',
+                  srv.transport === 'stdio' ? `${srv.command || ''} ${(srv.args || []).join(' ')}`.trim() : (srv.url || ''),
+                ].filter(Boolean).join('\n');
+                return h('label', {
+                  key: srv.id,
+                  className: `wb-asm-mcp-chip ${checked ? 'active' : ''}`,
+                  'data-assembly-mcp-item': srv.id,
+                  title: tip,
+                },
+                h('input', {
+                  type: 'checkbox',
+                  checked,
+                  onChange: () => toggleMcpServer(srv.id),
+                }),
+                h('span', { className: 'wb-asm-mcp-name' }, srv.name || srv.id),
+                h('span', { className: `wb-asm-mcp-tp tp-${String(srv.transport || 'stdio').toLowerCase()}` }, tp));
+              }))
+          : h('div', { className: 'wb-asm-empty' },
+              h('span', null, '尚未配置启用的外部 MCP 服务。'),
+              onOpenOrchestrator ? h('button', {
+                type: 'button',
+                className: 'wb-link-btn',
+                style: { marginLeft: 6 },
+                onClick: () => { setOpen(false); onOpenOrchestrator(); },
+              }, '去配置 →') : null),
+        h('div', { className: 'wb-asm-mcp-hint' }, '单模型与编排器均可按需直挂；应用后 Gemini 自动热重载，Codex / API 下一轮直接携带。'))),
 
     // Sticky Footer
     h('div', { className: 'wb-asm-foot' },
@@ -869,7 +964,7 @@ export function SessionAssemblyControl({
           type: 'button',
           className: 'wb-btn wb-btn-primary wb-btn-sm',
           'data-assembly-apply': '1',
-          disabled: saving || (draftAsm.mode === 'custom' && previewActiveSpecialistIds.length === 0 && !brainChanged),
+          disabled: saving || (draftAsm.mode === 'custom' && previewActiveSpecialistIds.length === 0 && !brainChanged && !mcpChanged),
           onClick: () => void applyAssembly(),
         }, primaryActionLabel)))) : null);
 }

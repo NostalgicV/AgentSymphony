@@ -285,10 +285,241 @@ pub enum CodeBuddyEvent {
     Usage(Value),
 }
 
+/// Decide whether a `session/request_permission` tool call should be auto-allowed in readonly mode.
+/// CodeBuddy ACP omits `toolCall.kind` on permission requests and instead puts the tool name
+/// inside `_meta["codebuddy.ai/toolName"]` (e.g. `Read`, `Glob`, `Grep`, `Bash`, `mcp__server__tool`).
+pub fn is_readonly_codebuddy_tool_allowed(tool_call: &Value, raw_input: &Value) -> bool {
+    let kind = tool_call
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(kind.as_str(), "read" | "search" | "fetch" | "list" | "think") {
+        return true;
+    }
+    if matches!(kind.as_str(), "edit" | "write" | "delete") {
+        return false;
+    }
+
+    let tool_name = tool_call
+        .get("_meta")
+        .and_then(|m| m.get("codebuddy.ai/toolName"))
+        .or_else(|| tool_call.get("title"))
+        .or_else(|| tool_call.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let low = tool_name.to_ascii_lowercase();
+
+    // Always block file-mutating built-in tools
+    if matches!(
+        low.as_str(),
+        "write" | "edit" | "multiedit" | "notebookedit" | "delete" | "createfile" | "replacefile"
+    ) {
+        return false;
+    }
+
+    // Explicitly allow read-only built-in & MCP schema/resource lookup tools
+    if matches!(
+        low.as_str(),
+        "read"
+            | "glob"
+            | "grep"
+            | "ls"
+            | "webfetch"
+            | "websearch"
+            | "todoread"
+            | "taskoutput"
+            | "toolsearch"
+            | "listmcpresources"
+            | "readmcpresource"
+            | "list_mcp_resources"
+            | "read_mcp_resource"
+    ) {
+        return true;
+    }
+
+    // CodeBuddy uses `DeferExecuteTool` to load/invoke deferred MCP tool schemas.
+    // Validate the inner tool name/command instead of blindly rejecting the wrapper.
+    if low == "deferexecutetool" || low == "defer_execute_tool" {
+        let inner_name = raw_input
+            .get("toolName")
+            .or_else(|| raw_input.get("tool_name"))
+            .or_else(|| raw_input.get("name"))
+            .or_else(|| raw_input.get("tool"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if inner_name.is_empty() {
+            return true;
+        }
+        if matches!(
+            inner_name.as_str(),
+            "write" | "edit" | "multiedit" | "notebookedit" | "delete" | "createfile" | "replacefile"
+        ) {
+            return false;
+        }
+        if inner_name == "bash" || inner_name == "shell" || inner_name == "command" {
+            let cmd = raw_input
+                .get("arguments")
+                .or_else(|| raw_input.get("input"))
+                .or_else(|| raw_input.get("params"))
+                .and_then(|a| a.get("command").or_else(|| a.get("CommandLine")))
+                .or_else(|| raw_input.get("command"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return !cmd.trim().is_empty() && is_safe_readonly_command_hint(cmd);
+        }
+        let mutating = ["insert", "update", "delete", "drop", "truncate", "alter", "create_table", "exec_write", "write_file", "edit_file"];
+        return !mutating.iter().any(|kw| inner_name.contains(kw));
+    }
+
+    // Allow attached MCP tools (e.g., `mcp__demo-mysql__query`, `mcp__cloud-logs__...`),
+    // while still blocking clearly mutating tool names as a safety belt.
+    if low.starts_with("mcp__") {
+        let mutating = ["insert", "update", "delete", "drop", "truncate", "alter", "create_table", "exec_write", "write_file", "edit_file"];
+        return !mutating.iter().any(|kw| low.contains(kw));
+    }
+
+    // For shell/Bash calls, reuse our quote-aware readonly PowerShell/shell whitelist
+    if low == "bash" || low == "shell" || low == "command" || kind == "execute" {
+        let cmd = raw_input
+            .get("command")
+            .or_else(|| raw_input.get("CommandLine"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return !cmd.trim().is_empty() && is_safe_readonly_command_hint(cmd);
+    }
+
+    false
+}
+
+fn is_safe_readonly_command_hint(cmd: &str) -> bool {
+    let low = cmd.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let blocked = [
+        "rm ", "del ", "remove-item", "set-content", "add-content", "out-file",
+        "mv ", "move-item", "cp ", "copy-item", "git commit", "git push", "git reset",
+        "git checkout --", "npm install", "pip install", ">>", " > ",
+    ];
+    if blocked.iter().any(|b| low.contains(b)) {
+        return false;
+    }
+    let allowed_prefixes = [
+        "ls", "dir", "cat ", "type ", "head ", "tail ", "grep ", "rg ", "find ",
+        "pwd", "echo ", "date", "git status", "git diff", "git log", "git show",
+        "get-childitem", "get-content", "select-string", "wc ", "sed -n",
+    ];
+    // Validate every `;` or `&&` segment outside quotes so chained commands like
+    // `date -d ...; date -d ...` work while `date; curl ...` or `date; rm ...` are blocked.
+    let mut segs: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_s = false;
+    let mut in_d = false;
+    let chars: Vec<char> = low.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' && !in_d {
+            in_s = !in_s;
+            cur.push(ch);
+        } else if ch == '"' && !in_s {
+            in_d = !in_d;
+            cur.push(ch);
+        } else if !in_s && !in_d && ch == ';' {
+            if !cur.trim().is_empty() {
+                segs.push(cur.trim().to_string());
+            }
+            cur.clear();
+        } else if !in_s && !in_d && ch == '&' && chars.get(i + 1) == Some(&'&') {
+            if !cur.trim().is_empty() {
+                segs.push(cur.trim().to_string());
+            }
+            cur.clear();
+            i += 1;
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    if !cur.trim().is_empty() {
+        segs.push(cur.trim().to_string());
+    }
+    !segs.is_empty()
+        && segs.iter().all(|s| {
+            allowed_prefixes
+                .iter()
+                .any(|p| s.starts_with(p) || s == p.trim())
+        })
+}
+
+/// Parse CodeBuddy ACP `usage_update` notifications where actual token counts live in `_meta.usage`.
+pub fn parse_codebuddy_usage_update(update: &Value) -> Option<(Value, u64)> {
+    let size = update.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let inner = update.get("_meta").and_then(|m| m.get("usage"));
+    if let Some(u) = inner {
+        let input_tok = u
+            .get("prompt_tokens")
+            .or_else(|| u.get("input_tokens"))
+            .or_else(|| u.get("inputTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output_tok = u
+            .get("completion_tokens")
+            .or_else(|| u.get("output_tokens"))
+            .or_else(|| u.get("outputTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cached_tok = u
+            .get("prompt_cache_hit_tokens")
+            .or_else(|| u.get("cache_read_input_tokens"))
+            .or_else(|| {
+                u.get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+            })
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let thought_tok = u
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = input_tok + output_tok;
+        if total > 0 {
+            let mut obj = json!({
+                "inputTokens": input_tok,
+                "outputTokens": output_tok,
+                "cachedReadTokens": cached_tok,
+                "totalTokens": total
+            });
+            if thought_tok > 0 {
+                obj["thoughtTokens"] = json!(thought_tok);
+            }
+            return Some((obj, size));
+        }
+    }
+    let used = update.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
+    if used > 0 {
+        return Some((
+            json!({
+                "inputTokens": used,
+                "outputTokens": 0,
+                "totalTokens": used
+            }),
+            size,
+        ));
+    }
+    None
+}
+
 struct EphemeralAcpConn {
     child: Child,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    stderr_tail: Arc<Mutex<Vec<String>>>,
     next_id: AtomicU64,
 }
 
@@ -307,6 +538,24 @@ impl EphemeralAcpConn {
         })?;
         let stdin = child.stdin.take().ok_or("无法打开 codebuddy stdin")?;
         let stdout = child.stdout.take().ok_or("无法打开 codebuddy stdout")?;
+        let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail_bg = stderr_tail.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    let mut buf = tail_bg.lock().await;
+                    buf.push(t.chars().take(400).collect());
+                    if buf.len() > 24 {
+                        buf.remove(0);
+                    }
+                }
+            });
+        }
         let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -370,9 +619,9 @@ impl EphemeralAcpConn {
                             })
                             .and_then(|o| o.get("optionId").or_else(|| o.get("option_id")).and_then(|v| v.as_str()));
                         let tc = params.get("toolCall").cloned().unwrap_or(json!({}));
-                        let kind = tc.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                        let raw_input = tc.get("rawInput").or_else(|| tc.get("input")).cloned().unwrap_or(json!({}));
                         let should_allow = if readonly_mode {
-                            matches!(kind.as_str(), "read" | "search" | "fetch" | "list" | "think")
+                            is_readonly_codebuddy_tool_allowed(&tc, &raw_input)
                         } else {
                             true
                         };
@@ -472,8 +721,18 @@ impl EphemeralAcpConn {
             child,
             stdin: stdin_arc,
             pending,
+            stderr_tail,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    async fn format_stderr_hint(&self) -> String {
+        let lines = self.stderr_tail.lock().await;
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!("（stderr: {}）", lines.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" | "))
+        }
     }
 
     async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -792,8 +1051,12 @@ pub async fn run_workbuddy_acp_prompt(
         extra.push(system_prompt.trim().chars().take(12_000).collect());
     }
     if readonly_mode {
+        // Use `default` + disallowed file-mutation tools instead of `plan`,
+        // so readonly DBA / SLS specialists actually invoke MCP & search tools instead of planning forever.
         extra.push("--permission-mode".into());
-        extra.push("plan".into());
+        extra.push("default".into());
+        extra.push("--disallowedTools".into());
+        extra.push("Write,Edit,MultiEdit,NotebookEdit".into());
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -878,14 +1141,8 @@ pub async fn run_workbuddy_acp_prompt(
             ev = rx.recv() => {
                 match ev {
                     Some(CodeBuddyEvent::Usage(u)) => {
-                        let input_tok = u.get("inputTokens").or_else(|| u.get("used")).and_then(|v| v.as_u64()).unwrap_or(0);
-                        let output_tok = u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        if input_tok + output_tok > 0 {
-                            usage = Some(json!({
-                                "inputTokens": input_tok,
-                                "outputTokens": output_tok,
-                                "totalTokens": input_tok + output_tok
-                            }));
+                        if let Some((parsed, _size)) = parse_codebuddy_usage_update(&u) {
+                            usage = Some(parsed);
                         }
                         on_event(CodeBuddyEvent::Usage(u));
                     }
@@ -898,14 +1155,8 @@ pub async fn run_workbuddy_acp_prompt(
                 while let Ok(ev) = rx.try_recv() {
                     match ev {
                         CodeBuddyEvent::Usage(u) => {
-                            let input_tok = u.get("inputTokens").or_else(|| u.get("used")).and_then(|v| v.as_u64()).unwrap_or(0);
-                            let output_tok = u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            if input_tok + output_tok > 0 {
-                                usage = Some(json!({
-                                    "inputTokens": input_tok,
-                                    "outputTokens": output_tok,
-                                    "totalTokens": input_tok + output_tok
-                                }));
+                            if let Some((parsed, _size)) = parse_codebuddy_usage_update(&u) {
+                                usage = Some(parsed);
                             }
                             on_event(CodeBuddyEvent::Usage(u));
                         }
@@ -917,6 +1168,7 @@ pub async fn run_workbuddy_acp_prompt(
         }
     };
 
+    let stderr_hint = conn_arc.format_stderr_hint().await;
     // Cleanly terminate ephemeral ACP child process
     *conn_arc.stdin.lock().await = None;
     drop(conn_arc);
@@ -935,7 +1187,7 @@ pub async fn run_workbuddy_acp_prompt(
             Ok((active_cb_sid, usage))
         }
         Err(e) if e.starts_with("AUTH_REQUIRED:") => Err(format_auth_required_error(region)),
-        Err(e) => Err(e),
+        Err(e) => Err(format!("{e}{stderr_hint}")),
     }
 }
 
@@ -979,5 +1231,76 @@ mod tests {
     #[test]
     fn resolves_node_binary_non_empty() {
         assert!(!resolve_node_binary().is_empty());
+    }
+
+    #[test]
+    fn readonly_permission_allows_mcp_and_reads_but_blocks_writes() {
+        let mcp_call = json!({
+            "toolCallId": "c1",
+            "_meta": { "codebuddy.ai/toolName": "mcp__aliyun-dms-prod-readonly__execute_query" }
+        });
+        assert!(is_readonly_codebuddy_tool_allowed(&mcp_call, &json!({})));
+
+        let mcp_drop = json!({
+            "toolCallId": "c2",
+            "_meta": { "codebuddy.ai/toolName": "mcp__mysql__drop_table" }
+        });
+        assert!(!is_readonly_codebuddy_tool_allowed(&mcp_drop, &json!({})));
+
+        let write_call = json!({
+            "toolCallId": "c3",
+            "_meta": { "codebuddy.ai/toolName": "Edit" }
+        });
+        assert!(!is_readonly_codebuddy_tool_allowed(&write_call, &json!({})));
+
+        let glob_call = json!({
+            "toolCallId": "c4",
+            "_meta": { "codebuddy.ai/toolName": "Glob" }
+        });
+        assert!(is_readonly_codebuddy_tool_allowed(&glob_call, &json!({})));
+
+        let bash_ls = json!({
+            "toolCallId": "c5",
+            "_meta": { "codebuddy.ai/toolName": "Bash" }
+        });
+        assert!(is_readonly_codebuddy_tool_allowed(&bash_ls, &json!({ "command": "ls -la" })));
+        assert!(is_readonly_codebuddy_tool_allowed(
+            &bash_ls,
+            &json!({ "command": "date -d '2026-11-01 00:00:00' +%s; date -d '2026-12-01 00:00:00' +%s" })
+        ));
+        assert!(!is_readonly_codebuddy_tool_allowed(&bash_ls, &json!({ "command": "date; rm -rf foo" })));
+        assert!(!is_readonly_codebuddy_tool_allowed(&bash_ls, &json!({ "command": "rm -rf foo" })));
+
+        let defer_call = json!({
+            "toolCallId": "c6",
+            "_meta": { "codebuddy.ai/toolName": "DeferExecuteTool" }
+        });
+        assert!(is_readonly_codebuddy_tool_allowed(&defer_call, &json!({ "toolName": "mcp__sls__query_logs" })));
+        assert!(is_readonly_codebuddy_tool_allowed(&defer_call, &json!({})));
+        assert!(!is_readonly_codebuddy_tool_allowed(&defer_call, &json!({ "toolName": "mcp__mysql__drop_table" })));
+        assert!(!is_readonly_codebuddy_tool_allowed(&defer_call, &json!({ "toolName": "Edit" })));
+    }
+
+    #[test]
+    fn parses_codebuddy_usage_update_meta() {
+        let update = json!({
+            "used": 25845,
+            "size": 1000000,
+            "_meta": {
+                "usage": {
+                    "prompt_tokens": 25845,
+                    "completion_tokens": 28,
+                    "prompt_cache_hit_tokens": 512,
+                    "completion_tokens_details": { "reasoning_tokens": 26 }
+                }
+            }
+        });
+        let (u, size) = parse_codebuddy_usage_update(&update).unwrap();
+        assert_eq!(size, 1000000);
+        assert_eq!(u["inputTokens"], 25845);
+        assert_eq!(u["outputTokens"], 28);
+        assert_eq!(u["cachedReadTokens"], 512);
+        assert_eq!(u["thoughtTokens"], 26);
+        assert_eq!(u["totalTokens"], 25873);
     }
 }

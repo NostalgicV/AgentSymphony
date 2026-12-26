@@ -2873,64 +2873,81 @@ ul.wb-md-list ul.wb-md-list ul.wb-md-list {
   font: inherit;
 }
 
-/* Editorial Borderless-Frame GFM Tables (Claude / ChatGPT / Linear Style) */
+/* Editorial Responsive GFM Tables */
 .wb-table-wrap {
-  margin: 16px 0 20px;
+  margin: 14px 0 18px;
+  max-width: 100%;
   overflow-x: auto;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+  border: 1px solid var(--st-border);
+  border-radius: 10px;
+  background: var(--st-bg-surface);
+  scrollbar-width: thin;
 }
 
 .wb-md-table {
   width: 100%;
+  min-width: 0;
   border-collapse: collapse;
-  font-size: 13.5px;
-  line-height: 1.72;
+  font-size: 12.5px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
 }
 
 .wb-md-table th {
-  padding: 9px 14px;
+  padding: 8px 10px;
   text-align: left;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--st-ink-2);
-  background: transparent;
-  border-bottom: 1.5px solid var(--st-border-strong);
+  background: color-mix(in srgb, var(--st-bg-hover) 55%, transparent);
+  border-bottom: 1px solid var(--st-border-strong);
   white-space: nowrap;
 }
 
 .wb-md-table th:first-child,
 .wb-md-table td:first-child {
-  padding-left: 2px;
+  padding-left: 12px;
 }
 
 .wb-md-table th:last-child,
 .wb-md-table td:last-child {
-  padding-right: 2px;
+  padding-right: 12px;
 }
 
 .wb-md-table td {
-  padding: 12px 14px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--st-border-subtle);
   vertical-align: top;
   color: var(--st-ink-1);
   overflow-wrap: break-word;
+  word-break: break-word;
 }
 
 .wb-md-table td:first-child {
-  min-width: 104px;
-  word-break: keep-all;
+  min-width: 72px;
   font-weight: 600;
   color: var(--st-ink-1);
 }
 
+.wb-md-table td .wb-inline-code {
+  font-size: 11.5px;
+  padding: 1px 4.5px;
+  white-space: normal;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+
+.wb-md-table th .wb-inline-code {
+  font-size: 11.5px;
+  padding: 1px 4.5px;
+}
+
 .wb-md-table tbody tr:last-child td {
-  border-bottom: 1px solid var(--st-border);
+  border-bottom: 0;
 }
 
 .wb-md-table tbody tr:hover td {
-  background: color-mix(in srgb, var(--st-bg-hover) 40%, transparent);
+  background: color-mix(in srgb, var(--st-bg-hover) 45%, transparent);
 }
 
 /* ==========================================================================
@@ -13301,4 +13318,85 @@ ul.wb-md-list ul.wb-md-list ul.wb-md-list {
   border-radius: 12px;
   overflow: hidden;
   background: var(--st-bg-surface);
+}
+
+
+/* Pluggable external MCP rack inside Session Assembly Popover */
+.wb-asm-sec-head-r {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wb-asm-mcp-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 2px 0;
+}
+
+.wb-asm-mcp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--st-border);
+  background: var(--st-bg-surface);
+  color: var(--st-ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  max-width: 100%;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.wb-asm-mcp-chip:hover {
+  border-color: var(--st-accent-border);
+  color: var(--st-ink-1);
+}
+
+.wb-asm-mcp-chip.active {
+  border-color: var(--st-accent-border);
+  background: var(--st-accent-soft);
+  color: var(--st-accent);
+  font-weight: 550;
+}
+
+.wb-asm-mcp-chip input[type="checkbox"] {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  accent-color: var(--st-accent);
+  flex-shrink: 0;
+}
+
+.wb-asm-mcp-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 155px;
+}
+
+.wb-asm-mcp-tp {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--st-bg-subtle);
+  color: var(--st-ink-3);
+  flex-shrink: 0;
+}
+
+.wb-asm-mcp-chip.active .wb-asm-mcp-tp {
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--st-accent);
+}
+
+.wb-asm-mcp-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--st-ink-3);
 }

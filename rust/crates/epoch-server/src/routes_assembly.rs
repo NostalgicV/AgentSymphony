@@ -51,7 +51,22 @@ fn preview_names(names: &[String], max_items: usize) -> String {
     format!("{} 等 {} 个", names[..max_items].join("、"), names.len())
 }
 
+fn resolve_mcp_names(store: &Value, ids: &[String]) -> Vec<String> {
+    let map = store.get("mcpServers").and_then(|v| v.as_object());
+    ids.iter()
+        .map(|id| {
+            map.and_then(|m| m.get(id))
+                .and_then(|s| s.get("name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(id.as_str())
+                .to_string()
+        })
+        .collect()
+}
+
 fn build_assembly_history_record(
+    store: &Value,
     prev: &EffectiveAssembly,
     next: &EffectiveAssembly,
     after_turn_id: &str,
@@ -74,11 +89,30 @@ fn build_assembly_history_record(
         .collect();
     let active: Vec<String> = next.specialists.iter().map(|s| s.agent_name.clone()).collect();
 
+    let prev_mcp_set: HashSet<&str> = prev.mcp_server_ids.iter().map(|s| s.as_str()).collect();
+    let next_mcp_set: HashSet<&str> = next.mcp_server_ids.iter().map(|s| s.as_str()).collect();
+    let added_mcp_ids: Vec<String> = next
+        .mcp_server_ids
+        .iter()
+        .filter(|id| !prev_mcp_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let removed_mcp_ids: Vec<String> = prev
+        .mcp_server_ids
+        .iter()
+        .filter(|id| !next_mcp_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let added_mcps = resolve_mcp_names(store, &added_mcp_ids);
+    let removed_mcps = resolve_mcp_names(store, &removed_mcp_ids);
+    let active_mcps = resolve_mcp_names(store, &next.mcp_server_ids);
+
     let mode_changed = prev.assembly.mode != next.assembly.mode;
     let preset_changed = prev.assembly.preset_id != next.assembly.preset_id;
     let policy_changed =
         prev.delegation_mode != next.delegation_mode || prev.allow_write != next.allow_write;
     let overrides_changed = prev.assembly.overrides != next.assembly.overrides;
+    let mcp_changed = !added_mcps.is_empty() || !removed_mcps.is_empty();
 
     if !mode_changed
         && !preset_changed
@@ -86,6 +120,7 @@ fn build_assembly_history_record(
         && removed.is_empty()
         && !policy_changed
         && !overrides_changed
+        && !mcp_changed
     {
         return None;
     }
@@ -103,7 +138,7 @@ fn build_assembly_history_record(
         }
     } else if mode_changed || (next.assembly.mode == "preset" && preset_changed) {
         format!("已切换装配：{from_label} → {to_label}（{}）", preview_names(&active, 3))
-    } else {
+    } else if !added.is_empty() || !removed.is_empty() || policy_changed || overrides_changed {
         let mut parts: Vec<String> = Vec::new();
         if !added.is_empty() {
             parts.push(format!("+{}", preview_names(&added, 3)));
@@ -129,7 +164,24 @@ fn build_assembly_history_record(
             parts.push("更新专精参数覆写".into());
         }
         format!("已调整「{to_label}」：{}", parts.join(" · "))
+    } else {
+        "已调整外部 MCP".into()
     };
+
+    if mcp_changed {
+        let mut mp = Vec::new();
+        if !added_mcps.is_empty() {
+            mp.push(format!("+MCP:{}", preview_names(&added_mcps, 2)));
+        }
+        if !removed_mcps.is_empty() {
+            mp.push(format!("-MCP:{}", preview_names(&removed_mcps, 2)));
+        }
+        if text == "已调整外部 MCP" {
+            text = format!("已调整外部 MCP：{}", mp.join(" · "));
+        } else {
+            text.push_str(&format!(" · {}", mp.join(" · ")));
+        }
+    }
 
     if !hub_label.is_empty() {
         text.push_str(&format!(" · 主脑 → {hub_label}"));
@@ -147,6 +199,9 @@ fn build_assembly_history_record(
         "addedSpecialists": added,
         "removedSpecialists": removed,
         "activeSpecialists": active,
+        "addedMcps": added_mcps,
+        "removedMcps": removed_mcps,
+        "activeMcps": active_mcps,
         "delegationMode": if next.enabled { next.delegation_mode.as_str() } else { "" },
         "allowWrite": next.allow_write,
         "hubLabel": hub_label,
@@ -257,7 +312,7 @@ pub async fn apply_session_assembly_core(
         })
         .unwrap_or_default();
 
-    if let Some(ev_rec) = build_assembly_history_record(&prev_eff, &eff, &after_turn_id, &hub_label) {
+    if let Some(ev_rec) = build_assembly_history_record(&updated_store, &prev_eff, &eff, &after_turn_id, &hub_label) {
         let _ = state.store.update_store(|store| {
             if let Some(obj) = store["sessions"].get_mut(&outer_id).and_then(|v| v.as_object_mut()) {
                 let mut hist = obj
@@ -306,10 +361,11 @@ pub async fn apply_session_assembly_core(
         });
     }
 
-    // If the active backend is an idle `agy` session and orchestration flipped off<->on,
+    // If the active backend is an idle `agy` session and orchestration or external MCPs changed,
     // mark it for clean MCP reload on the next `session/load` so tools hot-plug without restart.
     let active_sid = resolve_active_backend_id(&updated_store, &outer_id);
-    if active_sid.starts_with("agy:") && prev_eff.enabled != eff.enabled {
+    let mcp_changed = prev_eff.mcp_server_ids != eff.mcp_server_ids;
+    if active_sid.starts_with("agy:") && (prev_eff.enabled != eff.enabled || mcp_changed) {
         state.runtime.invalidate_agy_loaded_for_mcp(&active_sid).await;
     }
 
@@ -349,6 +405,7 @@ pub async fn apply_session_assembly_core(
         "allowWrite": eff.allow_write,
         "delegationMode": eff.delegation_mode,
         "effectiveSpecialists": eff.specialists,
+        "effectiveMcpServerIds": eff.mcp_server_ids,
         "hub": hub_result
     }))
 }
@@ -485,7 +542,8 @@ pub async fn handle_save_assembly_preset(
                     "specialistIds": [],
                     "disabledSpecialistIds": [],
                     "overrides": {},
-                    "policyOverride": {}
+                    "policyOverride": {},
+                    "mcpServerIds": cur_asm.mcp_server_ids
                 }),
                 Some(&cur_asm),
             );

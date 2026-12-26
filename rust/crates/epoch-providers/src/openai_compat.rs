@@ -801,7 +801,7 @@ pub fn hub_orchestrator_tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "delegate_task",
-                "description": "将子任务委派给指定专精模型执行。默认同中枢按专精与仓库复用会话；长任务若返回 status=\"running\"/\"already_running\"，请调用 wait_delegation(runId) 继续等待。",
+                "description": "将子任务委派给指定专精模型执行。默认快速异步派发（约 1.5s 内返回 status=\"running\" 和 runId），可在同一轮并发派发多个独立任务；全部派发后调用 wait_delegations(runIds=[...]) 批量等待（或单个调 wait_delegation(runId)）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -810,6 +810,7 @@ pub fn hub_orchestrator_tools() -> Vec<Value> {
                         "cwd": { "type": "string", "description": "可选：目标仓库或工作区的本地绝对路径" },
                         "files": { "type": "array", "items": { "type": "string" }, "description": "可选：与任务直接相关的文件路径列表" },
                         "expectedOutput": { "type": "string", "description": "可选：期望返回的结构化重点" },
+                        "async": { "type": "boolean", "description": "可选：默认 true（快速异步派发便于真并行）；传 false 同步最多等待 115s" },
                         "timeoutSec": { "type": "integer", "description": "可选：根据任务强度与专精模型能力估算的超时秒数（60-3600），留空自动估算且活跃推进会自动顺延" },
                         "newSession": { "type": "boolean", "description": "可选：默认 false 复用已有专精会话；传 true 强制新开" }
                     },
@@ -821,13 +822,28 @@ pub fn hub_orchestrator_tools() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "wait_delegation",
-                "description": "继续等待正在执行的专精委派任务（当 delegate_task 返回 running / already_running 时使用）",
+                "description": "继续等待单个正在执行的专精委派任务（当 delegate_task 返回 running / already_running 时使用）",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "runId": { "type": "string", "description": "委派任务 runId" }
                     },
                     "required": ["runId"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "wait_delegations",
+                "description": "批量并发等待多个正在执行的专精委派任务（推荐在并行派发多个 delegate_task 后使用）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "runIds": { "type": "array", "items": { "type": "string" }, "description": "待等待的 runId 列表（1-12 个）" },
+                        "waitMode": { "type": "string", "enum": ["all", "any"], "description": "all 等待全部完成（默认）；any 任意一个完成即返回" }
+                    },
+                    "required": ["runIds"]
                 }
             }
         }),

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use rand::RngCore;
@@ -43,7 +43,10 @@ use crate::openai_compat::{
     ThinkTagSplitter,
 };
 use crate::quota::{query_agy_quota, query_deepseek_balance, resolve_agy_binary};
-use crate::workbuddy::{query_workbuddy_credits, run_workbuddy_acp_prompt, CodeBuddyEvent};
+use crate::workbuddy::{
+    parse_codebuddy_usage_update, query_workbuddy_credits, run_workbuddy_acp_prompt,
+    CodeBuddyEvent,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -248,6 +251,17 @@ pub fn normalize_usage(raw: &Value) -> Option<Value> {
         out["thoughtTokens"] = json!(thought_tokens);
     }
     Some(out)
+}
+
+fn is_full_auto_mode(mode: &str) -> bool {
+    matches!(
+        mode.trim().to_ascii_lowercase().as_str(),
+        "auto" | "yolo" | "full-auto" | "full_auto" | "bypass" | "bypasspermissions"
+    )
+}
+
+fn is_external_mcp_permission_call(server_name: &str, tool_name: &str) -> bool {
+    !server_name.trim().is_empty() && !tool_name.trim().is_empty()
 }
 
 fn resolve_outer_id_from_store(store: &Value, maybe_slot_id: &str) -> String {
@@ -1690,13 +1704,12 @@ impl EpochRuntime {
                 let is_builtin_readonly_mcp = mcp_server_name.starts_with("dev_epoch")
                     && matches!(
                         mcp_tool_name,
-                        "wait_delegation" | "list_specialists" | "epoch_read" | "update_acceptance_checklist"
+                        "wait_delegation" | "wait_delegations" | "list_specialists" | "epoch_read" | "update_acceptance_checklist"
                     );
 
-                let is_specialist_session = self
-                    .store
-                    .read_fresh_snapshot()
-                    .ok()
+                let store_snap = self.store.read_fresh_snapshot().ok();
+                let is_specialist_session = store_snap
+                    .as_ref()
                     .and_then(|st| {
                         st.get("sessions")
                             .and_then(|s| s.get(&session_id))
@@ -1705,6 +1718,27 @@ impl EpochRuntime {
                             .map(|s| !s.is_empty())
                     })
                     .unwrap_or(false);
+
+                let live_mode = self.get_session_mode(&session_id).await;
+                let effective_mode = if !live_mode.is_empty() {
+                    live_mode
+                } else {
+                    store_snap
+                        .as_ref()
+                        .and_then(|st| {
+                            st.get("sessionPrefs")
+                                .and_then(|p| p.get(&session_id))
+                                .and_then(|x| x.get("config"))
+                                .and_then(|c| c.get("mode"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                        })
+                        .unwrap_or_default()
+                };
+                // Antigravity ACP always prompts for dynamically mounted external MCP tools even in Auto/yolo mode.
+                // Honor the user's explicit full-auto mode for MCP calls so Auto sessions flow without interruptions.
+                let auto_approve_mcp = is_full_auto_mode(&effective_mode)
+                    && is_external_mcp_permission_call(mcp_server_name, mcp_tool_name);
 
                 let cmd_text = raw_input_val
                     .and_then(|v| {
@@ -1723,7 +1757,7 @@ impl EpochRuntime {
                     && (epoch_orch::is_safe_readonly_agy_approval(&kind, cmd_text)
                         || epoch_orch::is_safe_readonly_agy_approval(tool_name_or_kind, cmd_text));
 
-                if is_builtin_readonly_mcp || safe_specialist_ro {
+                if is_builtin_readonly_mcp || auto_approve_mcp || safe_specialist_ro {
                     let allow_opt = options
                         .iter()
                         .find(|o| {
@@ -2169,34 +2203,158 @@ impl EpochRuntime {
         }
     }
 
+    fn resolve_session_external_mcp_ids(
+        store: &Value,
+        session_id: &str,
+        outer_id: &str,
+        doc: Option<&Value>,
+    ) -> Vec<String> {
+        let is_specialist = doc
+            .and_then(|d| d.get("isSpecialistChild"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || store
+                .get("sessions")
+                .and_then(|s| s.get(session_id))
+                .and_then(|b| b.get("delegatedFrom"))
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut push_list = |ids: Vec<String>| {
+            for id in ids {
+                let clean = id.trim().to_string();
+                if !clean.is_empty() && seen.insert(clean.clone()) {
+                    out.push(clean);
+                }
+            }
+        };
+        if let Some(d) = doc {
+            if let Some(arr) = d.get("mcpServerIds").and_then(|v| v.as_array()) {
+                push_list(arr.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+            }
+        }
+        if !is_specialist {
+            let eff = resolve_effective_assembly(store, outer_id);
+            push_list(eff.mcp_server_ids);
+        }
+        out
+    }
+
+    fn build_external_mcp_entries_acp(
+        &self,
+        external_mcp_ids: &[String],
+        store: &Value,
+    ) -> Vec<Value> {
+        let mut out = Vec::new();
+        let Some(servers_map) = store.get("mcpServers").and_then(|v| v.as_object()) else {
+            return out;
+        };
+        let mut used_names: HashSet<String> = HashSet::new();
+        used_names.insert("dev_epoch".into());
+        for id in external_mcp_ids {
+            let Some(srv) = servers_map.get(id) else {
+                continue;
+            };
+            if srv.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            let sname = srv.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+            let mut key = slugify_mcp_id(sname, id);
+            if key.is_empty() || !used_names.insert(key.clone()) {
+                let alt = slugify_mcp_id(id, id);
+                if alt.is_empty() || !used_names.insert(alt.clone()) {
+                    continue;
+                }
+                key = alt;
+            }
+            let transport = srv.get("transport").and_then(|v| v.as_str()).unwrap_or("stdio");
+            if transport == "stdio" {
+                let cmd = srv.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if cmd.is_empty() {
+                    continue;
+                }
+                let args: Vec<Value> = srv
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| json!(s)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut env_arr: Vec<Value> = Vec::new();
+                let mut env_seen: HashSet<String> = HashSet::new();
+                if let Some(env_keys) = srv.get("envKeys").and_then(|v| v.as_array()) {
+                    for ek_val in env_keys {
+                        if let Some(ek) = ek_val.as_str().filter(|s| !s.is_empty()) {
+                            let val = self.secrets.get(&mcp_env_secret_key(id, ek));
+                            if !val.is_empty() && env_seen.insert(ek.to_string()) {
+                                env_arr.push(json!({ "name": ek, "value": val }));
+                            }
+                        }
+                    }
+                }
+                if let Some(env_obj) = srv.get("env").and_then(|v| v.as_object()) {
+                    for (ek, ev) in env_obj {
+                        if let Some(vs) = ev.as_str() {
+                            if !vs.is_empty() && env_seen.insert(ek.clone()) {
+                                env_arr.push(json!({ "name": ek, "value": vs }));
+                            }
+                        }
+                    }
+                }
+                out.push(json!({
+                    "name": key,
+                    "command": cmd,
+                    "args": args,
+                    "env": env_arr
+                }));
+            } else if let Some(url) = srv.get("url").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                out.push(json!({
+                    "type": if transport == "sse" { "sse" } else { "http" },
+                    "name": key,
+                    "url": url.trim(),
+                    "headers": []
+                }));
+            }
+        }
+        out
+    }
+
     async fn build_mcp_servers_payload(
         &self,
         session_tag: &str,
         orchestrator_enabled: bool,
+        external_mcp_ids: &[String],
+        store: &Value,
     ) -> Value {
-        let Some(mcp_bin) = resolve_epoch_mcp_binary() else {
-            return json!([]);
-        };
-        let mut env = vec![json!({
-            "name": "DEV_EPOCH_WORKBENCH_HOME",
-            "value": self.data_dir.to_string_lossy().to_string()
-        })];
-        if let Some((url, token)) = self.bridge_endpoint.lock().await.clone() {
-            env.push(json!({ "name": "DEV_EPOCH_BRIDGE_URL", "value": url }));
-            env.push(json!({ "name": "DEV_EPOCH_BRIDGE_TOKEN", "value": token }));
-            if !session_tag.is_empty() {
-                env.push(json!({ "name": "DEV_EPOCH_SESSION_TAG", "value": session_tag }));
+        let mut servers: Vec<Value> = Vec::new();
+        if let Some(mcp_bin) = resolve_epoch_mcp_binary() {
+            let mut env = vec![json!({
+                "name": "DEV_EPOCH_WORKBENCH_HOME",
+                "value": self.data_dir.to_string_lossy().to_string()
+            })];
+            if let Some((url, token)) = self.bridge_endpoint.lock().await.clone() {
+                env.push(json!({ "name": "DEV_EPOCH_BRIDGE_URL", "value": url }));
+                env.push(json!({ "name": "DEV_EPOCH_BRIDGE_TOKEN", "value": token }));
+                if !session_tag.is_empty() {
+                    env.push(json!({ "name": "DEV_EPOCH_SESSION_TAG", "value": session_tag }));
+                }
+                if orchestrator_enabled {
+                    env.push(json!({ "name": "DEV_EPOCH_ORCHESTRATOR", "value": "1" }));
+                }
             }
-            if orchestrator_enabled {
-                env.push(json!({ "name": "DEV_EPOCH_ORCHESTRATOR", "value": "1" }));
-            }
+            servers.push(json!({
+                "name": "dev_epoch",
+                "command": mcp_bin,
+                "args": ["merge"],
+                "env": env
+            }));
         }
-        json!([{
-            "name": "dev_epoch",
-            "command": mcp_bin,
-            "args": ["merge"],
-            "env": env
-        }])
+        servers.extend(self.build_external_mcp_entries_acp(external_mcp_ids, store));
+        Value::Array(servers)
     }
 
     pub async fn refresh_agy_list(&self) -> Result<(), String> {
@@ -2598,11 +2756,15 @@ impl EpochRuntime {
             .and_then(|v| v.as_str())
             .map(|s| !s.is_empty())
             .unwrap_or(false);
-        let orch_on = !is_specialist_child && resolve_effective_assembly(&store, &outer_id).enabled;
+        let eff_asm = resolve_effective_assembly(&store, &outer_id);
+        let orch_on = !is_specialist_child && eff_asm.enabled;
+        let ext_mcp_ids = Self::resolve_session_external_mcp_ids(&store, session_id, &outer_id, None);
 
         let tag = new_uuid_like();
         self.mcp_tag_to_session.lock().await.insert(tag.clone(), session_id.to_string());
-        let mcp_servers = self.build_mcp_servers_payload(&tag, orch_on).await;
+        let mcp_servers = self
+            .build_mcp_servers_payload(&tag, orch_on, &ext_mcp_ids, &store)
+            .await;
 
         // Guard against ACP replaying historical chunks onto our already-hydrated transcript
         self.ignoring_replay.lock().await.insert(native_id.to_string());
@@ -3086,8 +3248,16 @@ impl EpochRuntime {
         }
 
         self.connect_agy().await?;
+        let store_snap = self.store.read_fresh_snapshot().unwrap_or_else(|_| json!({}));
+        let init_mcp_ids: Vec<String> = opts
+            .get("mcpServerIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
         let session_tag = new_uuid_like();
-        let mcp_servers = self.build_mcp_servers_payload(&session_tag, orch_enabled).await;
+        let mcp_servers = self
+            .build_mcp_servers_payload(&session_tag, orch_enabled, &init_mcp_ids, &store_snap)
+            .await;
         let res = self
             .agy_request(
                 "session/new",
@@ -3167,11 +3337,15 @@ impl EpochRuntime {
         title: &str,
         orch_enabled: bool,
         fallback_cwd: &str,
+        external_mcp_ids: &[String],
+        store: &Value,
     ) -> Result<String, String> {
         let (_, _, parent_native) = parse_session_key(parent_session_id);
         self.connect_agy().await?;
         let session_tag = new_uuid_like();
-        let mcp_servers = self.build_mcp_servers_payload(&session_tag, orch_enabled).await;
+        let mcp_servers = self
+            .build_mcp_servers_payload(&session_tag, orch_enabled, external_mcp_ids, store)
+            .await;
         let (parent_cwd, parent_models, parent_modes, parent_cfg, parent_ctx) = {
             let map = self.agy_sessions.lock().await;
             if let Some(r) = map.get(&parent_native) {
@@ -3999,7 +4173,7 @@ impl EpochRuntime {
                 let ans = self.ask_interactive_question(session_id, title, questions).await?;
                 Ok(serde_json::to_string_pretty(&ans).unwrap_or_default())
             }
-            "list_specialists" | "delegate_task" | "wait_delegation" | "update_acceptance_checklist" => {
+            "list_specialists" | "delegate_task" | "wait_delegation" | "wait_delegations" | "update_acceptance_checklist" => {
                 let (bridge_url, bridge_token) = self
                     .bridge_endpoint
                     .lock()
@@ -4184,12 +4358,8 @@ impl EpochRuntime {
         if !is_specialist {
             tool_defs.push(ask_question_tool());
         }
-        let mcp_server_ids: Vec<String> = doc
-            .get("mcpServerIds")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .unwrap_or_default();
-        let (mcp_tools, mcp_routing) = if !mcp_server_ids.is_empty() {
+        let mcp_server_ids = Self::resolve_session_external_mcp_ids(&store, session_id, &outer_id, Some(&doc));
+        let (mcp_tools, mcp_routing) = if !mcp_server_ids.is_empty() && api_format != "workbuddy" {
             list_mcp_tools_for_agent(&mcp_server_ids, &store, &self.secrets).await
         } else {
             (vec![], HashMap::new())
@@ -4276,58 +4446,16 @@ impl EpochRuntime {
         // (zero dependency on DeepSeek Harness / `dsh-connect-workbuddy`).
         if api_format == "workbuddy" {
             let tag = new_uuid_like();
-            self.mcp_tag_to_session.lock().await.insert(tag.clone(), session_id.to_string());
-            let mut mcp_servers: Vec<Value> = self
-                .build_mcp_servers_payload(&tag, orch_enabled)
-                .await
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            if !mcp_server_ids.is_empty() {
-                let servers_map = store.get("mcpServers").and_then(|v| v.as_object());
-                for id in &mcp_server_ids {
-                    let Some(srv) = servers_map.and_then(|m| m.get(id)) else { continue };
-                    if srv.get("enabled").and_then(|v| v.as_bool()) == Some(false) { continue; }
-                    let sname = srv.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-                    let transport = srv.get("transport").and_then(|v| v.as_str()).unwrap_or("stdio");
-                    if transport == "stdio" {
-                        let cmd = srv.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                        if cmd.is_empty() { continue; }
-                        let args = srv.get("args").cloned().unwrap_or_else(|| json!([]));
-                        let mut env_arr: Vec<Value> = Vec::new();
-                        if let Some(env_obj) = srv.get("env").and_then(|v| v.as_object()) {
-                            for (ek, ev) in env_obj {
-                                if let Some(vs) = ev.as_str() {
-                                    env_arr.push(json!({ "name": ek, "value": vs }));
-                                }
-                            }
-                        }
-                        if let Some(secret_map) = srv.get("envSecretKeys").and_then(|v| v.as_object()) {
-                            for (ek, sk) in secret_map {
-                                if let Some(sk_str) = sk.as_str() {
-                                    let val = self.secrets.get(sk_str);
-                                    if !val.is_empty() {
-                                        env_arr.push(json!({ "name": ek, "value": val }));
-                                    }
-                                }
-                            }
-                        }
-                        mcp_servers.push(json!({
-                            "name": sname,
-                            "command": cmd,
-                            "args": args,
-                            "env": env_arr
-                        }));
-                    } else if let Some(url) = srv.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                        mcp_servers.push(json!({
-                            "type": if transport == "sse" { "sse" } else { "http" },
-                            "name": sname,
-                            "url": url,
-                            "headers": []
-                        }));
-                    }
-                }
-            }
+            let mcp_servers: Vec<Value> = if !is_specialist {
+                self.mcp_tag_to_session.lock().await.insert(tag.clone(), session_id.to_string());
+                self.build_mcp_servers_payload(&tag, orch_enabled, &mcp_server_ids, &store)
+                    .await
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                self.build_external_mcp_entries_acp(&mcp_server_ids, &store)
+            };
 
             let readonly_mode = is_specialist && doc.get("capability").and_then(|v| v.as_str()).unwrap_or("readonly") != "write";
             let prev_cb_sid = doc
@@ -4336,6 +4464,7 @@ impl EpochRuntime {
                 .map(String::from);
             let turn_started_iso = now_iso();
             let mut wb_err: Option<String> = None;
+            let mut last_flush = Instant::now();
             let mut on_ev = |ev: CodeBuddyEvent| match ev {
                 CodeBuddyEvent::Text(t) => {
                     if !t.is_empty() {
@@ -4349,6 +4478,15 @@ impl EpochRuntime {
                             "channel": "text",
                             "text": t
                         }));
+                        if last_flush.elapsed() >= Duration::from_millis(600) {
+                            if let Some(m) = live_messages.get_mut(asst_msg_idx) {
+                                m["text"] = json!(acc_text);
+                                m["thinking"] = if acc_thinking.is_empty() { Value::Null } else { json!(acc_thinking) };
+                                m["toolCalls"] = json!(all_tool_calls);
+                            }
+                            flush_oai(&mut doc, &live_messages, &live_turns, &history);
+                            last_flush = Instant::now();
+                        }
                     }
                 }
                 CodeBuddyEvent::Thinking(t) => {
@@ -4364,6 +4502,14 @@ impl EpochRuntime {
                             "reasoningKind": "thinking",
                             "text": t
                         }));
+                        if last_flush.elapsed() >= Duration::from_millis(600) {
+                            if let Some(m) = live_messages.get_mut(asst_msg_idx) {
+                                m["thinking"] = json!(acc_thinking);
+                                m["toolCalls"] = json!(all_tool_calls);
+                            }
+                            flush_oai(&mut doc, &live_messages, &live_turns, &history);
+                            last_flush = Instant::now();
+                        }
                     }
                 }
                 CodeBuddyEvent::ToolCall(tc) => {
@@ -4389,8 +4535,30 @@ impl EpochRuntime {
                         "itemId": item_id,
                         "toolCall": normalized
                     }));
+                    if let Some(m) = live_messages.get_mut(asst_msg_idx) {
+                        m["toolCalls"] = json!(all_tool_calls);
+                    }
+                    flush_oai(&mut doc, &live_messages, &live_turns, &history);
+                    last_flush = Instant::now();
                 }
-                CodeBuddyEvent::Usage(_) => {}
+                CodeBuddyEvent::Usage(u) => {
+                    if let Some((parsed, size)) = parse_codebuddy_usage_update(&u) {
+                        let used = parsed.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if used > 0 {
+                            let cw = if size > 0 {
+                                json!({ "used": used, "size": size })
+                            } else {
+                                json!({ "used": used })
+                            };
+                            doc["contextWindow"] = cw.clone();
+                            self.events.emit(json!({
+                                "type": "chat.meta",
+                                "sessionId": session_id,
+                                "contextWindow": cw
+                            }));
+                        }
+                    }
+                }
             };
 
             let res = run_workbuddy_acp_prompt(
@@ -5134,8 +5302,10 @@ impl EpochRuntime {
             }
         }
 
-        // Also forward any external MCP servers explicitly attached to a specialist
+        // Also forward any external MCP servers explicitly attached to a specialist or session assembly
         let servers = store.get("mcpServers").and_then(|v| v.as_object());
+        let mut used_codex_keys: HashSet<String> = HashSet::new();
+        used_codex_keys.insert("dev_epoch".into());
         for id in external_mcp_ids {
             let Some(srv) = servers.and_then(|m| m.get(id)) else {
                 continue;
@@ -5144,7 +5314,14 @@ impl EpochRuntime {
                 continue;
             }
             let sname = srv.get("name").and_then(|v| v.as_str()).unwrap_or(id);
-            let key = slugify_mcp_id(sname, id);
+            let mut key = slugify_mcp_id(sname, id);
+            if key.is_empty() || !used_codex_keys.insert(key.clone()) {
+                let alt = slugify_mcp_id(id, id);
+                if alt.is_empty() || !used_codex_keys.insert(alt.clone()) {
+                    continue;
+                }
+                key = alt;
+            }
             let transport = srv.get("transport").and_then(|v| v.as_str()).unwrap_or("stdio");
             if transport == "stdio" {
                 let cmd = srv.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -5301,11 +5478,7 @@ impl EpochRuntime {
         // Register MCP tag so `epoch-mcp.exe` callbacks resolve back to this Codex session
         let session_tag = new_uuid_like();
         self.mcp_tag_to_session.lock().await.insert(session_tag.clone(), session_id.to_string());
-        let mcp_server_ids: Vec<String> = doc
-            .get("mcpServerIds")
-            .and_then(|v| v.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-            .unwrap_or_default();
+        let mcp_server_ids = Self::resolve_session_external_mcp_ids(&store, session_id, &outer_id, Some(&doc));
         let mcp_cli_args = self
             .build_codex_mcp_cli_args(&session_tag, orch_enabled, &mcp_server_ids, &store)
             .await;
@@ -6111,5 +6284,83 @@ mod tests {
         assert_eq!(mapped["q1"], "hotkey");
         assert!(mapped.get("q1_other").is_none());
         assert_eq!(mapped["q2_other"], "Ctrl+Shift+Q");
+    }
+
+    #[test]
+    fn builds_external_mcp_acp_entries_with_secrets_and_skips_disabled_or_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        let secrets = SecretsStore::new(dir.path());
+        secrets.set(&mcp_env_secret_key("mcp-sls", "SLS_TOKEN"), "secret-xyz").unwrap();
+        let rt = EpochRuntime::new(
+            dir.path().to_path_buf(),
+            store,
+            secrets,
+            ProviderEventBus::default(),
+            true,
+        );
+        let store_val = json!({
+            "mcpServers": {
+                "mcp-sls": {
+                    "id": "mcp-sls",
+                    "name": "SLS日志",
+                    "transport": "stdio",
+                    "command": "node",
+                    "args": ["sls.js"],
+                    "envKeys": ["SLS_TOKEN"],
+                    "enabled": true
+                },
+                "mcp-http": {
+                    "id": "mcp-http",
+                    "name": "Remote Docs",
+                    "transport": "http",
+                    "url": "https://example.com/mcp",
+                    "enabled": true
+                },
+                "mcp-off": {
+                    "id": "mcp-off",
+                    "name": "Disabled",
+                    "transport": "stdio",
+                    "command": "node",
+                    "enabled": false
+                },
+                "mcp-dup": {
+                    "id": "mcp-dup",
+                    "name": "dev_epoch",
+                    "transport": "stdio",
+                    "command": "node",
+                    "enabled": true
+                }
+            }
+        });
+        let entries = rt.build_external_mcp_entries_acp(
+            &[
+                "mcp-sls".into(),
+                "mcp-http".into(),
+                "mcp-off".into(),
+                "mcp-dup".into(),
+            ],
+            &store_val,
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["command"], "node");
+        assert_eq!(entries[0]["env"], json!([{ "name": "SLS_TOKEN", "value": "secret-xyz" }]));
+        assert_eq!(entries[1]["type"], "http");
+        assert_eq!(entries[1]["url"], "https://example.com/mcp");
+        assert_eq!(entries[2]["name"], "mcp_dup");
+    }
+
+    #[test]
+    fn recognizes_full_auto_modes_for_mcp_auto_approval() {
+        assert!(is_full_auto_mode("auto"));
+        assert!(is_full_auto_mode("Auto"));
+        assert!(is_full_auto_mode("yolo"));
+        assert!(is_full_auto_mode("full_auto"));
+        assert!(!is_full_auto_mode("auto_edit"));
+        assert!(!is_full_auto_mode("default"));
+        assert!(!is_full_auto_mode("plan"));
+        assert!(!is_full_auto_mode(""));
+        assert!(is_external_mcp_permission_call("alibabacloud_sls", "sls_resolve_logstores"));
+        assert!(!is_external_mcp_permission_call("", "sls_resolve_logstores"));
     }
 }

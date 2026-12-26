@@ -131,7 +131,7 @@ impl McpHandler for MergeMcpServer {
                 }));
                 tools.push(json!({
                     "name": "delegate_task",
-                    "description": "向专精模型委派子任务。若返回 status=\"running\" 或 \"already_running\"，请调用 wait_delegation(runId) 继续等待。",
+                    "description": "向专精模型委派子任务。默认快速异步派发（约 1.5s 内若未完成即返回 status=\"running\" 和 runId），方便在同一轮内连续派发多个并行任务而不相互阻塞。所有并行任务派发完毕后，请调用 wait_delegations(runIds=[...]) 批量等待（或单个任务调 wait_delegation(runId)）。",
                     "inputSchema": {
                         "type": "object",
                         "required": ["agentId", "brief"],
@@ -142,6 +142,7 @@ impl McpHandler for MergeMcpServer {
                             "files": { "type": "array", "items": { "type": "string" } },
                             "expectedOutput": { "type": "string" },
                             "newSession": { "type": "boolean" },
+                            "async": { "type": "boolean", "description": "可选：默认 true（快速异步派发，便于并发）；传 false 则在本次调用内同步最多等待 115s。" },
                             "timeoutSec": { "type": "integer", "minimum": 60, "maximum": 3600, "description": "可选：根据任务复杂度与专精模型能力估算的超时秒数（60-3600）。简单核查 180-300s，多文件编码 600-900s，跨模块重构+编译单测 900-1500s；留空则自动估算，且活跃推进时会自动顺延。" },
                             "useWorktree": { "type": "boolean", "description": "编码写任务是否自动创建独立 Git Worktree 隔离执行，支持同仓库多写任务真并行" }
                         }
@@ -149,12 +150,24 @@ impl McpHandler for MergeMcpServer {
                 }));
                 tools.push(json!({
                     "name": "wait_delegation",
-                    "description": "继续等待正在运行的专精委派任务。",
+                    "description": "继续等待单个正在运行的专精委派任务。",
                     "inputSchema": {
                         "type": "object",
                         "required": ["runId"],
                         "properties": {
                             "runId": { "type": "string" }
+                        }
+                    }
+                }));
+                tools.push(json!({
+                    "name": "wait_delegations",
+                    "description": "批量并发等待多个正在运行的专精委派任务。默认 waitMode=\"all\" 等待全部完成（超时会返回已完成的结果和 pendingRunIds）；waitMode=\"any\" 在任意一个完成后立即返回。",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["runIds"],
+                        "properties": {
+                            "runIds": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 12 },
+                            "waitMode": { "type": "string", "enum": ["all", "any"] }
                         }
                     }
                 }));
@@ -223,6 +236,8 @@ impl McpHandler for MergeMcpServer {
                     .await
                 }
                 "delegate_task" => {
+                    let sync_wait = args.get("async").and_then(|v| v.as_bool()) == Some(false);
+                    let wait_ms = if sync_wait { 115_000 } else { 1_500 };
                     self.post_bridge(
                         "/api/internal/delegate-task",
                         json!({
@@ -235,7 +250,7 @@ impl McpHandler for MergeMcpServer {
                             "newSession": args.get("newSession").and_then(|v| v.as_bool()).unwrap_or(false),
                             "timeoutSec": args.get("timeoutSec"),
                             "useWorktree": args.get("useWorktree").and_then(|v| v.as_bool()),
-                            "waitTimeoutMs": 115_000
+                            "waitTimeoutMs": wait_ms
                         }),
                     )
                     .await
@@ -245,6 +260,17 @@ impl McpHandler for MergeMcpServer {
                         "/api/internal/wait-delegation",
                         json!({
                             "runId": args.get("runId"),
+                            "waitTimeoutMs": 115_000
+                        }),
+                    )
+                    .await
+                }
+                "wait_delegations" => {
+                    self.post_bridge(
+                        "/api/internal/wait-delegation",
+                        json!({
+                            "runIds": args.get("runIds"),
+                            "waitMode": args.get("waitMode").and_then(|v| v.as_str()).unwrap_or("all"),
                             "waitTimeoutMs": 115_000
                         }),
                     )
