@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Conduct Models. Ship in Harmony.</strong><br/>
-  即插即用的多模型交响编排桌面工作台 · Local-First Rust (Tauri v2) Multi-Model AI Coding &amp; Orchestration Workbench
+  Local-First Rust (Tauri v2) Multi-Model AI Coding &amp; Orchestration Workbench · 即插即用的多模型交响编排桌面工作台
 </p>
 
 <p align="center">
@@ -14,137 +14,142 @@
   <img alt="License" src="https://img.shields.io/badge/License-MIT-64748b?style=flat-square" />
 </p>
 
----
-
-**AgentSymphony** 是一款基于 **纯 Rust 单体后端（Tauri v2 + Axum + SQLite WAL）** 与 **React 19** 构建的本地优先（Local-First）多模型 AI 工程与编排桌面工作台。
-
-它打破了“一个对话绑定一个模型、普通对话与编排器割裂”的限制，原生整合 **Antigravity CLI（Gemini ACP）**、**Codex CLI（ChatGPT 订阅）**、**OpenAI / Responses / Anthropic API** 与 **WorkBuddy**。零常驻 Node.js 后台进程，单二进制内嵌 HTTP/WS 网关、原生 MCP 服务与本地 WebView2 桌面壳，让单模型独奏与多专精交响合奏在同一条对话流里自由切换。
+<p align="center">
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 ---
 
-## 功能亮点与界面预览
+**AgentSymphony** is a **local-first, multi-model AI coding and orchestration desktop workbench** built on a **pure-Rust monolithic backend (Tauri v2 + Axum + SQLite WAL)** and **React 19**.
 
-### 1. 多引擎实时对话、专精并行委派与 `#专精` 单轮借用
-
-- **精简双行顶栏 + 悬浮指挥舱**：左侧聚焦标题、分类与装配胶囊，下方展示状态、工作区路径、生效规则与共享上下文板；支持多模态贴图、`@文件` 引用、`/` 提示词模板、运行中排队插话与打断改发。
-- **实时专精委派卡 & 装配时间线**：对话流内自动记录 **装配切换分割线**，通过左色条卡片实时追踪 Codex / Gemini / API 专精的 **Git Worktree 并行隔离状态**、耗时与 Token 明细，并内置验收清单与分模型 Token 累计。
-- **`#专精` 单轮临时借用**：即使在纯单模型模式下，也可以在输入框输入 `#专精名` 单轮临时借用任意专精执行并将结果汇流回主脑，不修改当前会话装配。
-
-![多引擎实时对话与专精委派](docs/screenshots/01-chat-orchestration.png)
+It breaks the rigid "one conversation locked to one model" workflow by uniting **Antigravity CLI (Gemini ACP)**, **Codex CLI (ChatGPT subscription)**, **OpenAI / Responses / Anthropic APIs**, and **WorkBuddy** inside a single lightweight native binary—zero persistent Node.js daemons, embedded HTTP/WebSocket gateway, native Rust MCP server, and WebView2 desktop shell. Switch seamlessly between **solo model execution** and **multi-specialist orchestration** right inside the same conversation thread.
 
 ---
 
-### 2. 对话模型装配台（即插即用 · 抗压缩热插拔）
+## Key Features & Screenshots
 
-- **主脑槽随时热切换**：在原对话内无缝切换 `Antigravity / Codex CLI / OpenAI / Anthropic / DeepSeek` 主脑、模型与思考强度，明确标注引擎本地权限（`可读写工作区` vs `只读工作区 + MCP`），不新建会话。
-- **三档专精装配槽**：
-  - **单模型**：一键卸载全部专精，历史专精结论仍保留在上下文中；
-  - **编排器预设**：支持在当前对话独立开关某条路由、额外加挂专精，以及行内覆写单专精的模型/思考强度/超时（仅作用于本会话，不污染全局画布）；
-  - **自由装配**：任意勾选专精组合并可一键 **「另存为全局编排器画布」**。
-- **全引擎抗上下文压缩锚点**：OpenAI 顶层 `system`、Codex CLI `developer_instructions`、Antigravity 嵌入式 `dev-epoch://assembly-state.md`（界面自动无痕剥离），确保长对话压缩后模型依然严格遵守当前装配纪律。
+### 1. Multi-Engine Live Chat, Parallel Specialist Delegation & `#Specialist` Direct Borrow
 
-![对话模型装配台](docs/screenshots/02-session-assembly.png)
+- **Streamlined Two-Line Header & Floating Command Dock**: Keep focus on title, category, and live assembly status with subtle monospace workspace path, active rules, and shared context board underneath. Supports multimodal image paste, `@file` mentions, `/` prompt templates, mid-turn message queueing, and graceful interrupt-steering.
+- **Live Specialist Cards & Assembly Timeline**: Inline **assembly change dividers** record every mid-thread switch directly in the conversation stream. Track Codex, Gemini, and API specialists via color-coded cards with **Git Worktree isolation status**, elapsed time, acceptance checklist progress, and per-model token attribution.
+- **`#Specialist` Single-Turn Borrow**: Even in pure single-model mode, type `#specialist` in the composer to borrow any specialist for a single turn—live delegation progress streams inline and results flow back to your primary brain without mutating your session assembly.
 
----
-
-### 3. 可视化多编排器画布（AI Orchestrator）
-
-- 按任务类型与推理强度管理多套编排器（如 **标准研发 / 轻量速修 / 深度攻坚 / 线上排障**），拖拽节点连线定义中枢到专精的只读调研线（青绿）与编码写盘线（琥珀）。
-- 内置 **同仓写互斥锁**、**Git Worktree 并行编码隔离**、**自适应动态超时与活跃续期**、**只读安全命令引号感知白名单** 与 **防雪球派单护栏**。
-
-![可视化多编排器画布](docs/screenshots/03-orchestrator-canvas.png)
+![Multi-Engine Live Chat & Specialist Delegation](docs/screenshots/01-chat-orchestration.png)
 
 ---
 
-### 4. 分支脉络与专精卫星轨画布（Branch & Merge DAG）
+### 2. Dynamic Model Assembly Workbench (Plug-and-Play · Compaction-Proof)
 
-- 支持从任意历史轮次命名分叉（原生分叉 + 历史快照分叉混合兜底），在泳道式 DAG 画布中清晰区分 **主干分叉脉络** 与 **专精委派卫星轨**（可折叠收纳），右侧「来龙去脉」面板一键定位上下游并执行多会话 **智能上下文合并（直注 / 蒸馏交接 `handoff.md` + MCP 分页回查）**。
+- **Hot-Swap Primary Brain In-Place**: Switch primary engine (`Antigravity / Codex CLI / OpenAI / Anthropic / DeepSeek`), model, and reasoning effort mid-conversation without opening a new thread, with explicit local capability badges (`Workspace Read/Write` vs `Read-Only + MCP`).
+- **Three-Mode Specialist Rack**:
+  - **Solo (`off`)**: Unload all specialists in one click while keeping completed specialist findings in context;
+  - **Orchestrator Preset (`preset`)**: Toggle individual routes, attach extra ad-hoc specialists, or override per-specialist model / reasoning effort / timeout scoped only to the current session;
+  - **Custom Assembly (`custom`)**: Mix and match any specialists freely and save the combination as a reusable global orchestrator preset in one click.
+- **Compaction-Proof High-Priority Anchors**: Enforces current assembly boundaries across long conversations via top-level `system` prompts (OpenAI/Anthropic), per-turn `-c developer_instructions` (Codex CLI), and cleanly stripped ACP embedded resources (`dev-epoch://assembly-state.md`) on Antigravity.
 
-![分支关系与专精卫星轨画布](docs/screenshots/04-branch-canvas.png)
-
----
-
-### 5. 双视图并行会话看板（Session Command Board）
-
-- 自动聚合全部工作区主对话（子专精折叠为角标并实时冒泡待授权/待回复提醒），支持 **实时状态视图（待办 / 进行中 / 待我处理 / 待验收 / 已完成）** 与 **分类检索视图** 一键切换，直接导出 Markdown 发版清单。
-
-![双视图并行会话看板](docs/screenshots/05-session-board.png)
+![Dynamic Model Assembly Workbench](docs/screenshots/02-session-assembly.png)
 
 ---
 
-### 6. 浅色 / 深曜石双主题（Precision Minimalist Light & Dark）
+### 3. Visual Multi-Orchestrator Canvas
 
-- 全站内置浅色精密光感与 **深曜石暗色主题（Obsidian Dark `#0E1117`）**，高对比护眼配色与统一微光状态指示，适合长时间编码与多线并行调度。
+- Design and manage multiple task-specific orchestrators (**Standard Dev / Quick Fix / Deep Architecture / Read-Only Ops Triage**) on an interactive node canvas with color-coded read-only research routes (teal) and write-capable coding routes (amber).
+- Built-in **per-repository write mutex locks**, **Git Worktree parallel coding isolation**, **adaptive dynamic timeouts with activity-based auto-extension**, **quote-aware read-only shell whitelisting**, and **anti-snowball delegation guards**.
 
-![深曜石暗色主题](docs/screenshots/06-dark-theme.png)
+![Visual Multi-Orchestrator Canvas](docs/screenshots/03-orchestrator-canvas.png)
 
 ---
 
-## 技术架构
+### 4. Branch Lineage & Specialist Satellite DAG Canvas
+
+- Fork any conversation from any historical turn with custom naming (hybrid native fork + snapshot fallback). The swimlane DAG canvas clearly separates **primary fork branches** from collapsible **specialist delegation satellite rails**, complete with a minimap, lineage inspector, and **smart multi-session context merge** (direct injection or distilled `handoff.md` with paginated MCP transcript lookup).
+
+![Branch Lineage & Specialist Satellite DAG Canvas](docs/screenshots/04-branch-canvas.png)
+
+---
+
+### 5. Dual-View Parallel Session Command Board
+
+- Automatically aggregates primary conversation threads across all workspaces (folding child delegations into badges while bubbling approval/input alerts up to parent cards). Toggle between **Live Status View (`Backlog / Running / Needs Attention / Review / Done`)** and **Category & Search View**, and export Markdown release summaries in one click.
+
+![Dual-View Parallel Session Command Board](docs/screenshots/05-session-board.png)
+
+---
+
+### 6. Precision Minimalist Light & Obsidian Dark Themes
+
+- Built-in **Precision Minimalist Light** (`#F8F9FB` / `#F4F5F8`) and **Obsidian Dark** (`#0E1117`) themes with crisp 1px hairlines, tabular monospace telemetry, and cohesive status accents designed for long engineering sessions.
+
+![Obsidian Dark Theme](docs/screenshots/06-dark-theme.png)
+
+---
+
+## Architecture
 
 ```text
 AgentSymphony Desktop (Pure Rust · Tauri v2)
-├── rust/src-tauri              # WebView2 桌面壳、原生文件/目录/通知 IPC、内嵌网关启动
-├── rust/crates/epoch-server    # Axum HTTP REST + WebSocket 实时事件总线与会话路由
-├── rust/crates/epoch-providers # Antigravity ACP / Codex CLI / OpenAI·Responses·Anthropic / WorkBuddy / MCP 池
-├── rust/crates/epoch-orch      # SessionAssembly、动态编排协议、共享上下文、自适应超时与写互斥锁
-├── rust/crates/epoch-core      # SQLite WAL 台账存储、工作区检索引擎、Git Worktree、Transcript 解析与规则同步
-├── rust/crates/epoch-mcp       # 原生独立 MCP 二进制（多会话分页回查 + 中枢委派桥接 + 运维 MCP）
-└── src/web                     # React 19 前端（esbuild 单文件打包至 dist/workbench.html）
+├── rust/src-tauri              # WebView2 desktop shell, native file/folder/notification IPC, embedded gateway launcher
+├── rust/crates/epoch-server    # Axum HTTP REST API + WebSocket live event bus & session router
+├── rust/crates/epoch-providers # Antigravity ACP / Codex CLI / OpenAI·Responses·Anthropic / WorkBuddy / MCP pool
+├── rust/crates/epoch-orch      # SessionAssembly, dynamic hub protocols, shared context board, adaptive timeout & write locks
+├── rust/crates/epoch-core      # SQLite WAL ledger store, workspace search, Git Worktree, transcript parser & rules sync
+├── rust/crates/epoch-mcp       # Standalone native Rust MCP binary (paginated merge reader, hub delegation bridge & ops MCP)
+└── src/web                     # React 19 frontend (bundled via esbuild into a single dist/workbench.html)
 ```
 
 ---
 
-## 快速开始
+## Quick Start
 
-### 环境要求
-- **Node.js** `>= 22.5`（用于打包前端与运行 JS 单测）
-- **Rust** 工具链（stable）及 Windows MSVC 构建环境（用于编译纯 Rust 桌面端）
-- 按需安装本地引擎：`Antigravity CLI (agy)`、`Codex CLI (codex)`，或直接配置 OpenAI / Anthropic / DeepSeek 等兼容 API Key。
+### Prerequisites
+- **Node.js** `>= 22.5` (for frontend bundling and JS unit tests)
+- **Rust** toolchain (`stable`) + Windows MSVC build tools (for compiling the native Rust desktop app)
+- Optional local engines: `Antigravity CLI (agy)`, `Codex CLI (codex)`, or any OpenAI / Anthropic / DeepSeek compatible API key.
 
-### 构建与运行
+### Build & Run
 
 ```powershell
-# 1. 安装前端构建依赖
+# 1. Install frontend build dependencies
 npm install
 
-# 2. 构建前端单文件产物 dist/workbench.html（修改 src/web/* 后仅需此步，约 1 秒）
+# 2. Bundle single-file frontend dist/workbench.html (~1s after editing src/web/*)
 npm run build
 
-# 3. 运行 Rust 全量单元测试
+# 3. Run full Rust unit test suite
 node scripts/cargo-run.mjs test --offline
 
-# 4. 编译 Release 版桌面端（Tauri v2 + epoch-server + epoch-mcp）
+# 4. Build Release desktop binaries (Tauri v2 + epoch-server + epoch-mcp)
 node scripts/cargo-run.mjs build --release --offline
 
-# 5. 启动桌面端，或创建 Windows 桌面与开始菜单快捷方式
+# 5. Launch the native desktop app, or create Windows Desktop & Start Menu shortcuts
 npm run desktop:rust
 npm run install:shortcuts
 ```
 
-### 常用开发命令
+### Useful Development Commands
 
 ```powershell
-# 离线演示模式（不消耗真实模型额度）
+# Offline demo mode (no live LLM quota consumed)
 npm run desktop:rust:demo
 
-# 仅启动纯 Rust HTTP + WebSocket 服务
+# Run standalone pure-Rust HTTP + WebSocket server only
 npm run server:rust
 
-# 运行前端与核心逻辑回归测试
+# Run JS frontend & core regression tests
 node --test test/board.test.mjs test/markdown.test.mjs test/progress-timeline.test.mjs test/acp-runtime.test.mjs
 ```
 
 ---
 
-## 文档导航
+## Documentation
 
-| 文档 | 说明 |
+| Document | Description |
 | :--- | :--- |
-| [项目与功能全景 (`docs/PROJECT_OVERVIEW.md`)](docs/PROJECT_OVERVIEW.md) | 产品定位与各功能模块详解 |
-| [开发与架构指南 (`docs/DEVELOPMENT_GUIDE.md`)](docs/DEVELOPMENT_GUIDE.md) | 纯 Rust 6-Crate 架构、构建/发布流程、存储与前后端契约 |
-| [编排器与多模型接入 (`docs/ORCHESTRATOR_AND_PROVIDERS.md`)](docs/ORCHESTRATOR_AND_PROVIDERS.md) | 中枢—专精协议设计、多供应商与 MCP 集成说明 |
-| [接口与事件参考 (`docs/API_AND_EVENTS.md`)](docs/API_AND_EVENTS.md) | HTTP REST API 与 WebSocket 实时事件协议 |
+| [中文主页 (`README.zh-CN.md`)](README.zh-CN.md) | Complete Chinese README with feature walkthroughs |
+| [Project Overview (`docs/PROJECT_OVERVIEW.md`)](docs/PROJECT_OVERVIEW.md) | Full product handbook and module breakdown |
+| [Development & Architecture Guide (`docs/DEVELOPMENT_GUIDE.md`)](docs/DEVELOPMENT_GUIDE.md) | Pure-Rust 6-crate architecture, build/release workflow, storage & API contracts |
+| [Orchestrator & Providers (`docs/ORCHESTRATOR_AND_PROVIDERS.md`)](docs/ORCHESTRATOR_AND_PROVIDERS.md) | Hub-specialist protocol design, provider routing & MCP integration |
+| [API & Events Reference (`docs/API_AND_EVENTS.md`)](docs/API_AND_EVENTS.md) | HTTP REST endpoints and real-time WebSocket event schema |
 
 ---
 
