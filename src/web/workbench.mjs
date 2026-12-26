@@ -5,6 +5,8 @@ import { ChatPane } from './chat-pane.mjs';
 import { CommandPalette } from './command-palette.mjs';
 import { RulesView } from './rules-view.mjs';
 import { OrchestratorView } from './orchestrator-view.mjs';
+import { ModelsSettingsPanel } from './models-settings.mjs';
+import { MoveProjectModal } from './move-project-modal.mjs';
 import { listWorkspaces, workspaceOf, workspaceIdentity } from '../core/workspaces.mjs';
 import { isLiveSessionKey } from '../shared/session-id.mjs';
 import { resolveClientProjectRules, TRIGGER_META } from '../shared/rules-shared.mjs';
@@ -117,6 +119,12 @@ function TrashIcon() {
     h('path', { d: 'M4.2 4.2l.6 8.8a1 1 0 0 0 1 .9h4.4a1 1 0 0 0 1-.9l.6-8.8' }));
 }
 
+function MoveFolderIcon() {
+  return h('svg', { width: 12.5, height: 12.5, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+    h('path', { d: 'M2.5 5.5A1.5 1.5 0 0 1 4 4h3.5l1.5 1.7H16A1.5 1.5 0 0 1 17.5 7.2v7.3A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5z' }),
+    h('path', { d: 'M8 10.7h4.5M10.7 8.8l2 1.9-2 1.9' }));
+}
+
 function SidebarToggleIcon({ collapsed }) {
   return h('svg', { width: 14.5, height: 14.5, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
     h('rect', { x: 2.5, y: 3.5, width: 15, height: 13, rx: 2 }),
@@ -175,6 +183,127 @@ function NavIcon({ kind }) {
     h('rect', { x: 2.5, y: 3, width: 4, height: 14, rx: 1.2 }),
     h('rect', { x: 8, y: 3, width: 4, height: 10, rx: 1.2 }),
     h('rect', { x: 13.5, y: 3, width: 4, height: 12, rx: 1.2 }));
+}
+
+function SettingsIcon() {
+  return h('svg', {
+    width: 14.5, height: 14.5, viewBox: '0 0 20 20', fill: 'none',
+    stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round',
+    'aria-hidden': true,
+  },
+  h('circle', { cx: 10, cy: 10, r: 2.6 }),
+  h('path', { d: 'M16.2 10c0-.4-.04-.78-.11-1.15l1.55-1.2-1.5-2.6-1.82.73a6.2 6.2 0 0 0-2-1.15l-.27-1.93H8.95l-.27 1.93a6.2 6.2 0 0 0-2 1.15l-1.82-.73-1.5 2.6 1.55 1.2a6.4 6.4 0 0 0 0 2.3l-1.55 1.2 1.5 2.6 1.82-.73c.59.49 1.26.88 2 1.15l.27 1.93h3.1l.27-1.93c.74-.27 1.41-.66 2-1.15l1.82.73 1.5-2.6-1.55-1.2c.07-.37.11-.75.11-1.15z' }));
+}
+
+function getAgyModeOptions(engines = []) {
+  const agyEng = (engines || []).find(e => e && (e.id === 'agy' || e.engine === 'agy')) || null;
+  const modeOpt = (agyEng?.configOptions || []).find(o => o?.id === 'mode' && Array.isArray(o.options));
+  if (modeOpt?.options?.length) {
+    return {
+      defaultValue: String(modeOpt.currentValue || ''),
+      options: modeOpt.options.map(c => ({ value: String(c.value || ''), label: String(c.name || c.value || '') })).filter(o => o.value),
+    };
+  }
+  return {
+    defaultValue: 'default',
+    options: [
+      { value: 'default', label: 'Default' },
+      { value: 'acceptEdits', label: 'Accept edits' },
+      { value: 'auto', label: 'Auto' },
+      { value: 'plan', label: 'Plan' },
+    ],
+  };
+}
+
+function SettingsModal({ store = null, engines = [], initialTab = 'general', onClose, onSaved, onModelsChanged, onReconnectEngines }) {
+  const modeCatalog = React.useMemo(() => getAgyModeOptions(engines), [engines]);
+  const [tab, setTab] = React.useState(initialTab === 'models' ? 'models' : 'general');
+  const [defaultPermissionMode, setDefaultPermissionMode] = React.useState(
+    () => String(store?.settings?.defaultPermissionMode || '')
+  );
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const ref = React.useRef(null);
+
+  React.useEffect(() => {
+    setTab(initialTab === 'models' ? 'models' : 'general');
+  }, [initialTab]);
+
+  React.useEffect(() => {
+    ref.current?.showModal();
+    return () => ref.current?.close();
+  }, []);
+
+  const hasSavedVal = !defaultPermissionMode || modeCatalog.options.some(o => o.value === defaultPermissionMode);
+
+  const save = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await bridge.post('/settings', { defaultPermissionMode });
+      await onSaved?.(res?.settings || { defaultPermissionMode });
+    } catch (err) {
+      setError(err.message || '保存设置失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return h('dialog', {
+    ref,
+    className: `wb-dialog wb-settings-dialog ${tab === 'models' ? 'wb-settings-dialog-wide' : ''}`,
+    'data-settings-modal': '1',
+    onCancel: e => { e.preventDefault(); if (!busy) onClose(); },
+  },
+  h('div', { className: 'wb-settings-header' },
+    h('div', { className: 'wb-dialog-head' },
+      h('strong', null, '工作台设置'),
+      h('span', null, tab === 'models' ? '集中管理本机 CLI 引擎状态与模型供应商（API Key / 官方登录态）' : '配置新建对话时的默认行为，立即对后续新对话生效')),
+    h('button', {
+      type: 'button',
+      className: 'wb-icon-btn',
+      title: '关闭设置',
+      'aria-label': '关闭设置',
+      onClick: onClose,
+    }, '×')),
+  h('div', { className: 'wb-segmented wb-settings-tabs', role: 'tablist', 'aria-label': '设置分类' },
+    [
+      { id: 'general', label: '通用设置' },
+      { id: 'models', label: `模型与供应商${Object.keys(store?.providers || {}).length ? ` ${Object.keys(store.providers).length}` : ''}` },
+    ].map(t => h('button', {
+      key: t.id,
+      type: 'button',
+      role: 'tab',
+      'aria-selected': tab === t.id,
+      'data-settings-tab': t.id,
+      className: `wb-seg-btn ${tab === t.id ? 'active' : ''}`,
+      onClick: () => { setTab(t.id); setError(''); },
+    }, t.label))),
+  tab === 'models'
+    ? h('div', { className: 'wb-settings-models-body' },
+        h(ModelsSettingsPanel, {
+          engines,
+          onChanged: onModelsChanged,
+          onReconnectEngines,
+        }))
+    : h(React.Fragment, null,
+        h('label', { className: 'wb-field' }, '新建对话默认权限模式（Antigravity）',
+          h('select', {
+            className: 'wb-input',
+            'aria-label': '新建对话默认权限模式',
+            'data-setting-default-mode': '1',
+            value: defaultPermissionMode,
+            onChange: e => setDefaultPermissionMode(e.target.value),
+          },
+          h('option', { value: '' }, `跟随 CLI 默认${modeCatalog.defaultValue ? `（${modeCatalog.defaultValue}）` : ''}`),
+          !hasSavedVal ? h('option', { value: defaultPermissionMode }, `${defaultPermissionMode}（当前值）`) : null,
+          modeCatalog.options.map(opt => h('option', { key: opt.value, value: opt.value }, opt.label)))),
+        h('p', { className: 'wb-settings-hint' }, '创建新的 Antigravity 对话时自动应用此权限模式（如 Auto、Accept edits、Plan）；仍可在新建弹窗或对话底部随时单独调整。'),
+        error ? h('div', { className: 'wb-banner wb-banner-error', role: 'alert' }, error) : null,
+        h('div', { className: 'wb-dialog-actions' },
+          h('button', { type: 'button', className: 'wb-btn', disabled: busy, onClick: onClose }, '取消'),
+          h('button', { type: 'button', className: 'wb-btn wb-btn-primary', 'data-settings-save': '1', disabled: busy, onClick: () => void save() }, busy ? '保存中…' : '保存设置'))));
 }
 
 function ThemeIcon({ dark }) {
@@ -280,6 +409,8 @@ function NewChatModal({ workspaces, defaultCwd = '', seed = null, store = null, 
   const [hubEngine, setHubEngine] = React.useState('agy'); // 'agy' | 'codex' | 'openai:<providerId>'
   const [hubModel, setHubModel] = React.useState('');
   const [hubReasoning, setHubReasoning] = React.useState('');
+  const [hubMode, setHubMode] = React.useState(() => String(store?.settings?.defaultPermissionMode || ''));
+  const agyModeCatalog = React.useMemo(() => getAgyModeOptions(engines), [engines]);
   const [selectedOrchId, setSelectedOrchId] = React.useState('');
   const [orchestratorEnabled, setOrchestratorEnabled] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
@@ -567,6 +698,7 @@ function NewChatModal({ workspaces, defaultCwd = '', seed = null, store = null, 
         ...(parsedHubChoice.engine === 'openai' ? { providerId: parsedHubChoice.providerId } : {}),
         ...(chosenModel ? { model: chosenModel } : {}),
         ...(hubReasoning ? { reasoningEffort: hubReasoning } : {}),
+        ...(parsedHubChoice.engine === 'agy' && hubMode ? { mode: hubMode } : {}),
         orchestratorEnabled,
         ...(selectedOrchId ? { orchestratorId: selectedOrchId } : {}),
         project: cwd.trim(),
@@ -669,7 +801,7 @@ function NewChatModal({ workspaces, defaultCwd = '', seed = null, store = null, 
           h('span', { className: 'wb-newchat-rule-name' }, rule.title),
           h('span', { className: 'wb-newchat-rule-tag' }, tMeta.short));
       })) : null),
-  h('div', { className: 'wb-newchat-hub-grid', 'data-newchat-hub': '1' },
+  h('div', { className: `wb-newchat-hub-grid ${parsedHubChoice.engine === 'agy' ? 'has-mode' : ''}`, 'data-newchat-hub': '1' },
     h('label', { className: 'wb-field wb-hub-col-engine' }, '中枢对话引擎',
       h('select', {
         className: 'wb-input',
@@ -720,7 +852,19 @@ function NewChatModal({ workspaces, defaultCwd = '', seed = null, store = null, 
         onChange: e => setHubReasoning(e.target.value),
       },
       h('option', { value: '' }, reasoningCatalog.defaultValue ? `默认 (${reasoningCatalog.defaultValue})` : '默认'),
-      reasoningCatalog.options.map(opt => h('option', { key: opt.value, value: opt.value }, opt.label))))),
+      reasoningCatalog.options.map(opt => h('option', { key: opt.value, value: opt.value }, opt.label)))),
+    parsedHubChoice.engine === 'agy' ? h('label', { className: 'wb-field wb-hub-col-mode' }, '权限模式',
+      h('select', {
+        className: 'wb-input',
+        'aria-label': '选择新建对话权限模式',
+        'data-newchat-mode': '1',
+        value: hubMode,
+        onChange: e => setHubMode(e.target.value),
+      },
+      h('option', { value: '' }, store?.settings?.defaultPermissionMode
+        ? `默认 (${store.settings.defaultPermissionMode})`
+        : `默认 (${agyModeCatalog.defaultValue || 'Default'})`),
+      agyModeCatalog.options.map(opt => h('option', { key: opt.value, value: opt.value }, opt.label)))) : null),
   h('div', { className: 'wb-newchat-orch-bar wb-newchat-orch-select-bar' },
     h('div', { className: 'wb-newchat-orch-left' },
       h('span', { className: 'wb-newchat-orch-lbl' }, 'AI 编排器'),
@@ -938,7 +1082,8 @@ export function WorkbenchShell() {
   const [engines, setEngines] = React.useState([]);
   const [globalApprovals, setGlobalApprovals] = React.useState([]);
   const [globalQuestions, setGlobalQuestions] = React.useState([]);
-  const [panel, setPanel] = React.useState(null); // 'import' | 'recovery' | 'new-chat' | 'new-project' | null
+  const [panel, setPanel] = React.useState(null); // 'import' | 'recovery' | 'new-chat' | 'new-project' | 'settings' | null
+  const [settingsTab, setSettingsTab] = React.useState('general');
   const [newChatSeed, setNewChatSeed] = React.useState(null);
   const [cmdkOpen, setCmdkOpen] = React.useState(false);
   const [sideQuery, setSideQuery] = React.useState('');
@@ -1218,6 +1363,7 @@ export function WorkbenchShell() {
   const [busy, setBusy] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState(null);
   const [deleteBusy, setDeleteBusy] = React.useState(false);
+  const [moveTarget, setMoveTarget] = React.useState(null);
   const [isDark, setIsDark] = React.useState(() => typeof document !== 'undefined' && document.documentElement.classList.contains('dark'));
 
   const stateDataRef = React.useRef(null);
@@ -1491,7 +1637,16 @@ export function WorkbenchShell() {
     }
   };
 
+  const openSettings = (initialTab = 'general') => {
+    setSettingsTab(initialTab === 'models' ? 'models' : 'general');
+    setPanel('settings');
+  };
+
   const openPanel = kind => {
+    if (kind === 'settings') {
+      openSettings('general');
+      return;
+    }
     if (kind === 'import') {
       void runAction(async () => {
         setPanel('import');
@@ -1660,6 +1815,20 @@ export function WorkbenchShell() {
     setEpochActiveKind(nextView.kind || 'home');
     setEpochGeneration(v => v + 1);
     setMode('epoch');
+  };
+
+  const openBoardWithContext = (overrides = {}) => {
+    const hasExplicitWs = overrides.workspace !== undefined || overrides.project !== undefined;
+    let contextWorkspace = '';
+    if (!hasExplicitWs && mode === 'chat' && activeSessionId) {
+      const curSession = (stateData?.sessions || []).find(s => s.id === activeSessionId);
+      contextWorkspace = curSession?.cwd || bindings[activeSessionId]?.project || '';
+    }
+    openEpochView({
+      kind: 'board',
+      ...(contextWorkspace ? { contextWorkspace } : {}),
+      ...overrides,
+    });
   };
 
   const openRulesView = (draftSeed = null) => {
@@ -1851,6 +2020,14 @@ export function WorkbenchShell() {
         'aria-label': pref.archived ? '从归档恢复' : '归档隐藏',
         onClick: e => { e.stopPropagation(); void updateSessionPref(session.id, { archived: !pref.archived, pinned: false }); },
       }, h(ArchiveIcon, { restore: Boolean(pref.archived) })),
+      h('button', {
+        type: 'button',
+        className: 'wb-session-act',
+        title: '移动到其他项目',
+        'aria-label': `移动对话 ${session.title || '未命名对话'} 到其他项目`,
+        'data-sidebar-move': session.id,
+        onClick: e => { e.stopPropagation(); setMoveTarget(session); },
+      }, h(MoveFolderIcon)),
       h('button', {
         type: 'button',
         className: 'wb-session-act danger',
@@ -2064,7 +2241,7 @@ export function WorkbenchShell() {
           className: `wb-rail-btn ${mode === 'epoch' && epochActiveKind === 'board' ? 'active' : ''}`,
           title: '会话看板',
           'aria-label': '会话看板',
-          onClick: () => openEpochView({ kind: 'board' }),
+          onClick: () => openBoardWithContext(),
         }, h(NavIcon, { kind: 'board' }),
           (totalUnreadCount > 0 || boardSummary.attention > 0)
             ? h('span', { className: `wb-rail-dot ${boardSummary.attention > 0 ? 'warn' : 'unread'}` })
@@ -2170,7 +2347,7 @@ export function WorkbenchShell() {
           h(NavIcon, { kind: 'canvas' }),
           h('span', null, '分支关系画布'),
           allLiveSessions.length ? h('span', { className: 'wb-nav-badge' }, String(allLiveSessions.length)) : null),
-        h('button', { className: `wb-nav-item ${mode === 'epoch' && epochActiveKind === 'board' ? 'active' : ''}`, onClick: () => openEpochView({ kind: 'board' }) },
+        h('button', { className: `wb-nav-item ${mode === 'epoch' && epochActiveKind === 'board' ? 'active' : ''}`, onClick: () => openBoardWithContext() },
           h(NavIcon, { kind: 'board' }),
           h('span', null, '会话看板'),
           boardSummary.attention > 0
@@ -2241,6 +2418,17 @@ export function WorkbenchShell() {
                     h('span', { className: 'wb-ws-group-cnt' }, String(group.sessions.length))),
                     group.path ? h('button', {
                       type: 'button',
+                      className: 'wb-ws-quick-board',
+                      'data-ws-open-board': group.path,
+                      title: `打开「${group.name}」会话看板`,
+                      'aria-label': `打开 ${group.name} 会话看板`,
+                      onClick: e => {
+                        e.stopPropagation();
+                        openBoardWithContext({ workspace: group.path, explicitScope: true });
+                      },
+                    }, h(NavIcon, { kind: 'board' })) : null,
+                    group.path ? h('button', {
+                      type: 'button',
                       className: 'wb-ws-quick-add',
                       title: `在「${group.name}」新建对话`,
                       'aria-label': `在 ${group.name} 新建对话`,
@@ -2272,6 +2460,7 @@ export function WorkbenchShell() {
       h('div', { className: 'wb-side-foot' },
         h('button', { className: 'wb-btn', onClick: () => openPanel('import') }, '导入旧台账'),
         h('button', { className: 'wb-btn', onClick: () => openPanel('recovery') }, '恢复操作'),
+        h('button', { className: 'wb-btn wb-settings-btn', title: '工作台设置（通用设置 · 模型与供应商）', 'aria-label': '工作台设置', 'data-open-settings': '1', onClick: () => openSettings('general') }, h(SettingsIcon)),
         h('button', { className: 'wb-btn wb-theme-btn', title: '切换浅色/深色', 'aria-label': '切换浅色/深色', onClick: toggleTheme }, h(ThemeIcon, { dark: isDark })),
       ),
       h('div', {
@@ -2368,6 +2557,24 @@ export function WorkbenchShell() {
           openEpochView({ kind: 'board', project, ...(initialVersion ? { version: initialVersion } : {}) });
         },
       }) : null,
+      panel === 'settings' ? h(SettingsModal, {
+        store: stateData?.store || null,
+        engines,
+        initialTab: settingsTab,
+        onClose: () => setPanel(null),
+        onSaved: async () => {
+          setPanel(null);
+          await refreshShell();
+        },
+        onModelsChanged: async () => {
+          await refreshShell();
+          setEpochGeneration(v => v + 1);
+        },
+        onReconnectEngines: async () => {
+          await bridge.post('/engines/reconnect', {});
+          await refreshShell();
+        },
+      }) : null,
       panel === 'new-chat' ? h(NewChatModal, {
         workspaces,
         defaultCwd: newChatSeed?.cwd || '',
@@ -2389,6 +2596,7 @@ export function WorkbenchShell() {
       mode === 'orchestrator'
         ? h(OrchestratorView, {
             stateData,
+            onOpenModelSettings: () => openSettings('models'),
             onReloadAll: async () => { await refreshShell(); setEpochGeneration(v => v + 1); },
           })
         : mode === 'rules'
@@ -2410,9 +2618,11 @@ export function WorkbenchShell() {
                 onReloadAll: async () => { await refreshShell(); setEpochGeneration(v => v + 1); },
                 onSwitchSession: (id, navOpts = null) => jumpToSession(id, navOpts),
                 onOpenInGraph: id => openEpochView({ kind: 'canvas', focusId: id, canvas: { mode: 'graph' } }),
+                onOpenBoard: opts => openBoardWithContext({ ...(opts || {}), explicitScope: true }),
                 onOpenMerge: (id, project) => openEpochView({ kind: 'canvas', workspace: project }),
                 onOpenRules: draftSeed => openRulesView(draftSeed),
                 onOpenOrchestrator: () => openOrchestratorView(),
+                onMoveProject: sess => setMoveTarget(sess),
                 onSessionStateChange: handleSessionStateChange,
               })
             : h('div', { className: 'wb-epoch-host' },
@@ -2422,6 +2632,7 @@ export function WorkbenchShell() {
                   initialView: epochInitialView,
                   onViewChange: kind => setEpochActiveKind(kind),
                   onNewChat: target => openNewChatFor(target),
+                  onMoveProject: sess => setMoveTarget(sess),
                   onOpenSession: id => {
                     revealForkAncestors(id);
                     setChatNavTarget(null);
@@ -2433,6 +2644,17 @@ export function WorkbenchShell() {
                   onDataChange: refreshShell,
                 })),
     ),
+    moveTarget ? h(MoveProjectModal, {
+      session: moveTarget,
+      workspaces,
+      store: stateData?.store || null,
+      onClose: () => setMoveTarget(null),
+      onMoved: async () => {
+        setMoveTarget(null);
+        await refreshShell();
+        setEpochGeneration(v => v + 1);
+      },
+    }) : null,
     deleteTarget ? h('div', {
       className: 'wb-modal-overlay',
       role: 'dialog',

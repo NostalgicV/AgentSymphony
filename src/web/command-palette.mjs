@@ -2,6 +2,7 @@ import * as React from 'react';
 import { listWorkspaces } from '../core/workspaces.mjs';
 import { isLiveSessionKey } from '../shared/session-id.mjs';
 import { UNCATEGORIZED_ID, UNCATEGORIZED_META, getAllCategoriesForScope, getCategories, resolveCategory, hexToRgba } from '../shared/board-shared.mjs';
+import { readSavedBoardViews } from './board-view.mjs';
 
 const h = React.createElement;
 
@@ -67,6 +68,27 @@ export function CommandPalette({
       ];
       for (const act of actions) {
         if (matches(act.title, act.subtitle, act.hint)) list.push(act);
+      }
+      for (const sv of readSavedBoardViews()) {
+        if (matches(sv.name, '看板', '视图', sv.category, sv.workspace)) {
+          list.push({
+            id: `bview-${sv.id}`,
+            group: '常用看板视图',
+            title: sv.name,
+            subtitle: sv.workspace ? `${sv.workspace}` : '全部工作区',
+            hint: sv.mode === 'category' ? '分类视图' : '状态视图',
+            run: () => onOpenEpochView({
+              kind: 'board',
+              mode: sv.mode,
+              workspace: sv.workspace || '',
+              category: sv.category || '',
+              timeRange: sv.timeRange || 'all',
+              showArchived: Boolean(sv.showArchived),
+              onlyActive: Boolean(sv.onlyActive),
+              explicitScope: true,
+            }),
+          });
+        }
       }
     }
 

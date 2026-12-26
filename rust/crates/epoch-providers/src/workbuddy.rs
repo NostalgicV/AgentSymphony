@@ -1,61 +1,102 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{oneshot, Mutex};
 
 use crate::openai_compat::ProviderTestResult;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn now_iso() -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let secs = ms.div_euclid(1000);
-    let sub_ms = ms.rem_euclid(1000);
-    let days = secs.div_euclid(86400);
-    let sec_of_day = secs.rem_euclid(86400);
-    let hour = sec_of_day / 3600;
-    let min = (sec_of_day % 3600) / 60;
-    let sec = sec_of_day % 60;
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{sub_ms:03}Z")
+/// Default model suggestions per region when `session/new` does not return a full catalog.
+const CN_FALLBACK_MODELS: &[&str] = &[
+    "deepseek-v4.1-flash",
+    "default-model",
+    "fast-model",
+    "balanced-model",
+    "deep-model",
+    "hy4",
+    "hy3",
+    "glm-5.3",
+    "glm-5.3-flash",
+    "kimi-k3",
+    "kimi-k2.8-preview",
+];
+
+const GLOBAL_FALLBACK_MODELS: &[&str] = &[
+    "balanced-model",
+    "fast-model",
+    "deep-model",
+    "primary-model",
+    "default-model",
+    "gpt-6-astra",
+    "gpt-5.6-sol",
+    "gpt-5.5",
+    "gemini-3.5-flash",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkBuddyRegion {
+    Cn,
+    Global,
 }
 
-pub fn resolve_workbuddy_cli_script() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("DEV_EPOCH_WORKBUDDY_CLI") {
-        let pb = PathBuf::from(p);
-        if pb.exists() {
-            return Some(pb);
+impl WorkBuddyRegion {
+    pub fn from_base_url(base_url: &str) -> Self {
+        let s = base_url.trim().to_ascii_lowercase();
+        if s.contains("global") || s.contains("intl") || s.contains("overseas") || s.contains("external") {
+            Self::Global
+        } else {
+            Self::Cn
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(6) {
-            let cand = anc.join("scripts").join("workbuddy-cli.mjs");
-            if cand.exists() {
-                return Some(cand);
-            }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cn => "cn",
+            Self::Global => "global",
         }
     }
-    let rel = PathBuf::from("scripts/workbuddy-cli.mjs");
-    if rel.exists() {
-        return Some(rel);
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cn => "国内版",
+            Self::Global => "国际版",
+        }
     }
-    None
+
+    pub fn auth_method_id(self) -> &'static str {
+        match self {
+            Self::Cn => "internal",
+            Self::Global => "external",
+        }
+    }
+
+    pub fn config_dir(self, data_dir: Option<&Path>) -> PathBuf {
+        let base = data_dir
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".dev-epoch-workbench")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        match self {
+            Self::Cn => base.join("codebuddy-cn"),
+            Self::Global => base.join("codebuddy-global"),
+        }
+    }
+
+    pub fn fallback_models(self) -> Vec<String> {
+        let list = match self {
+            Self::Cn => CN_FALLBACK_MODELS,
+            Self::Global => GLOBAL_FALLBACK_MODELS,
+        };
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
 }
 
 pub fn resolve_node_binary() -> String {
@@ -78,101 +119,534 @@ pub fn resolve_node_binary() -> String {
     "node".to_string()
 }
 
-async fn run_workbuddy_json(cmd_name: &str, payload: Value, timeout_secs: u64) -> Result<Value, String> {
-    let script = resolve_workbuddy_cli_script()
-        .ok_or_else(|| "未找到 WorkBuddy 适配器脚本 scripts/workbuddy-cli.mjs".to_string())?;
-    let node_bin = resolve_node_binary();
-    let mut cmd = Command::new(&node_bin);
-    cmd.arg(&script)
-        .arg(cmd_name)
-        .stdin(Stdio::piped())
+/// Resolve `@tencent-ai/codebuddy-code` entrypoint without relying on `cmd.exe /C` wrapper on Windows
+/// so `kill_on_drop` terminates the real ACP process cleanly with zero orphaned child trees.
+pub fn resolve_codebuddy_acp_command() -> (String, Vec<String>) {
+    if let Ok(bin) = std::env::var("DEV_EPOCH_CODEBUDDY_BIN") {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            if trimmed.to_ascii_lowercase().ends_with(".cmd") {
+                return ("cmd.exe".into(), vec!["/C".into(), trimmed.into(), "--acp".into(), "--acp-transport".into(), "stdio".into()]);
+            }
+            return (trimmed.into(), vec!["--acp".into(), "--acp-transport".into(), "stdio".into()]);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let entry = Path::new(&appdata)
+                .join("npm")
+                .join("node_modules")
+                .join("@tencent-ai")
+                .join("codebuddy-code")
+                .join("bin")
+                .join("codebuddy");
+            if entry.exists() {
+                return (
+                    resolve_node_binary(),
+                    vec![
+                        entry.to_string_lossy().to_string(),
+                        "--acp".into(),
+                        "--acp-transport".into(),
+                        "stdio".into(),
+                    ],
+                );
+            }
+            let cmd_bin = Path::new(&appdata).join("npm").join("codebuddy.cmd");
+            if cmd_bin.exists() {
+                return (
+                    "cmd.exe".into(),
+                    vec![
+                        "/C".into(),
+                        cmd_bin.to_string_lossy().to_string(),
+                        "--acp".into(),
+                        "--acp-transport".into(),
+                        "stdio".into(),
+                    ],
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        for cand in [
+            "/usr/local/bin/codebuddy",
+            "/opt/homebrew/bin/codebuddy",
+        ] {
+            if Path::new(cand).exists() {
+                return (cand.into(), vec!["--acp".into(), "--acp-transport".into(), "stdio".into()]);
+            }
+        }
+    }
+
+    ("codebuddy".into(), vec!["--acp".into(), "--acp-transport".into(), "stdio".into()])
+}
+
+fn build_codebuddy_cmd(
+    region: WorkBuddyRegion,
+    api_key: &str,
+    data_dir: Option<&Path>,
+    extra_args: &[String],
+) -> Command {
+    let (prog, mut args) = resolve_codebuddy_acp_command();
+    args.extend(extra_args.iter().cloned());
+    let mut cmd = Command::new(&prog);
+    cmd.args(&args);
+
+    let cfg_dir = region.config_dir(data_dir);
+    let _ = std::fs::create_dir_all(&cfg_dir);
+    cmd.env("CODEBUDDY_CONFIG_DIR", &cfg_dir);
+
+    match region {
+        WorkBuddyRegion::Cn => {
+            cmd.env("CODEBUDDY_INTERNET_ENVIRONMENT", "internal");
+        }
+        WorkBuddyRegion::Global => {
+            cmd.env_remove("CODEBUDDY_INTERNET_ENVIRONMENT");
+        }
+    }
+
+    if !api_key.trim().is_empty() {
+        cmd.env("CODEBUDDY_API_KEY", api_key.trim());
+    } else {
+        cmd.env_remove("CODEBUDDY_API_KEY");
+    }
+
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动 WorkBuddy 本机插件桥接（需要本机 Node）：{e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let encoded = serde_json::to_vec(&payload).unwrap_or_default();
-        let _ = stdin.write_all(&encoded).await;
-        let _ = stdin.shutdown().await;
+/// Extract model IDs from CodeBuddy ACP `session/new` response (`models.availableModels` or `configOptions`).
+fn extract_models_from_acp(loaded: &Value, region: WorkBuddyRegion) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |id: &str| {
+        let clean = id.trim();
+        if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+            out.push(clean.to_string());
+        }
+    };
+    if let Some(arr) = loaded
+        .get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(id) = item
+                .get("modelId")
+                .or_else(|| item.get("id"))
+                .or_else(|| item.get("value"))
+                .and_then(|v| v.as_str())
+            {
+                push(id);
+            } else if let Some(id) = item.as_str() {
+                push(id);
+            }
+        }
+    }
+    if let Some(opts) = loaded.get("configOptions").and_then(|v| v.as_array()) {
+        for opt in opts {
+            if opt.get("id").and_then(|v| v.as_str()) == Some("model") {
+                if let Some(choices) = opt.get("options").and_then(|v| v.as_array()) {
+                    for c in choices {
+                        if let Some(v) = c.get("value").and_then(|x| x.as_str()) {
+                            push(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out = region.fallback_models();
+    }
+    out
+}
+
+fn format_auth_required_error(region: WorkBuddyRegion) -> String {
+    format!(
+        "WorkBuddy 官方 ACP（{}）尚未登录。请点击「登录官方账号」完成 {} 授权，或填入 CODEBUDDY_API_KEY。",
+        region.label(),
+        if region == WorkBuddyRegion::Cn { "微信" } else { "Google / GitHub" }
+    )
+}
+
+#[derive(Debug, Clone)]
+pub enum CodeBuddyEvent {
+    Text(String),
+    Thinking(String),
+    ToolCall(Value),
+    Usage(Value),
+}
+
+struct EphemeralAcpConn {
+    child: Child,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    next_id: AtomicU64,
+}
+
+impl EphemeralAcpConn {
+    async fn spawn(
+        region: WorkBuddyRegion,
+        api_key: &str,
+        data_dir: Option<&Path>,
+        extra_args: &[String],
+        event_tx: Option<tokio::sync::mpsc::UnboundedSender<CodeBuddyEvent>>,
+        readonly_mode: bool,
+    ) -> Result<Self, String> {
+        let mut cmd = build_codebuddy_cmd(region, api_key, data_dir, extra_args);
+        let mut child = cmd.spawn().map_err(|e| {
+            format!("无法启动 WorkBuddy 官方 ACP（@tencent-ai/codebuddy-code）：{e}。请确认已全局安装 @tencent-ai/codebuddy-code。")
+        })?;
+        let stdin = child.stdin.take().ok_or("无法打开 codebuddy stdin")?;
+        let stdout = child.stdout.take().ok_or("无法打开 codebuddy stdout")?;
+        let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let pending_bg = pending.clone();
+        let stdin_bg = stdin_arc.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                // JSON-RPC response to our outgoing request
+                if let Some(id_val) = msg.get("id").and_then(|v| v.as_u64()) {
+                    if msg.get("method").is_none() {
+                        if let Some(tx) = pending_bg.lock().await.remove(&id_val) {
+                            if let Some(err) = msg.get("error") {
+                                let code = err.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+                                let emsg = err
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("CodeBuddy ACP error");
+                                let _ = tx.send(Err(if code == -32000 {
+                                    format!("AUTH_REQUIRED:{emsg}")
+                                } else {
+                                    emsg.to_string()
+                                }));
+                            } else {
+                                let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(json!({}))));
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Server -> Client RPC request (e.g. session/request_permission)
+                    let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    if method == "session/request_permission" {
+                        let params = msg.get("params").cloned().unwrap_or(json!({}));
+                        let options = params.get("options").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                        let allow_opt = options
+                            .iter()
+                            .find(|o| {
+                                o.get("kind")
+                                    .and_then(|v| v.as_str())
+                                    .map(|k| k.starts_with("allow"))
+                                    .unwrap_or(false)
+                            })
+                            .and_then(|o| o.get("optionId").or_else(|| o.get("option_id")).and_then(|v| v.as_str()));
+                        let deny_opt = options
+                            .iter()
+                            .find(|o| {
+                                o.get("kind")
+                                    .and_then(|v| v.as_str())
+                                    .map(|k| k.starts_with("reject") || k.starts_with("deny"))
+                                    .unwrap_or(false)
+                            })
+                            .and_then(|o| o.get("optionId").or_else(|| o.get("option_id")).and_then(|v| v.as_str()));
+                        let tc = params.get("toolCall").cloned().unwrap_or(json!({}));
+                        let kind = tc.get("kind").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+                        let should_allow = if readonly_mode {
+                            matches!(kind.as_str(), "read" | "search" | "fetch" | "list" | "think")
+                        } else {
+                            true
+                        };
+                        let outcome = if should_allow {
+                            if let Some(oid) = allow_opt {
+                                json!({ "outcome": "selected", "optionId": oid })
+                            } else {
+                                json!({ "outcome": "cancelled" })
+                            }
+                        } else if let Some(oid) = deny_opt {
+                            json!({ "outcome": "selected", "optionId": oid })
+                        } else {
+                            json!({ "outcome": "cancelled" })
+                        };
+                        let resp_line = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": { "outcome": outcome }
+                        }))
+                        .unwrap_or_default();
+                        if let Some(st) = stdin_bg.lock().await.as_mut() {
+                            let _ = st.write_all(format!("{resp_line}\n").as_bytes()).await;
+                            let _ = st.flush().await;
+                        }
+                        continue;
+                    }
+
+                    // Unsupported client request: return empty error cleanly so agent never hangs
+                    let err_line = serde_json::to_string(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": { "code": -32601, "message": format!("Method not handled: {method}") }
+                    }))
+                    .unwrap_or_default();
+                    if let Some(st) = stdin_bg.lock().await.as_mut() {
+                        let _ = st.write_all(format!("{err_line}\n").as_bytes()).await;
+                        let _ = st.flush().await;
+                    }
+                    continue;
+                }
+
+                // Notifications (`session/update`)
+                if msg.get("method").and_then(|v| v.as_str()) == Some("session/update") {
+                    if let Some(tx) = &event_tx {
+                        let update = msg
+                            .get("params")
+                            .and_then(|p| p.get("update"))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let kind = update
+                            .get("sessionUpdate")
+                            .or_else(|| update.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        match kind {
+                            "agent_message_chunk" => {
+                                let txt = update
+                                    .get("content")
+                                    .and_then(|c| c.get("text"))
+                                    .or_else(|| update.get("text"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if !txt.is_empty() {
+                                    let _ = tx.send(CodeBuddyEvent::Text(txt.to_string()));
+                                }
+                            }
+                            "agent_thought_chunk" => {
+                                let txt = update
+                                    .get("content")
+                                    .and_then(|c| c.get("text"))
+                                    .or_else(|| update.get("text"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if !txt.is_empty() {
+                                    let _ = tx.send(CodeBuddyEvent::Thinking(txt.to_string()));
+                                }
+                            }
+                            "tool_call" | "tool_call_update" => {
+                                let _ = tx.send(CodeBuddyEvent::ToolCall(update));
+                            }
+                            "usage_update" => {
+                                let _ = tx.send(CodeBuddyEvent::Usage(update));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            *stdin_bg.lock().await = None;
+            let mut map = pending_bg.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err("CodeBuddy ACP 进程已退出".into()));
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin: stdin_arc,
+            pending,
+            next_id: AtomicU64::new(1),
+        })
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-        .await
-        .map_err(|_| format!("WorkBuddy {cmd_name} 请求超时（>{timeout_secs}s）"))?
-        .map_err(|e| format!("执行 WorkBuddy 插件失败：{e}"))?;
-
-    let raw_out = String::from_utf8_lossy(&output.stdout);
-    let last_line = raw_out
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-
-    // On Windows, native N-API teardown (e.g. Turing SDK / libuv) can occasionally exit non-zero
-    // AFTER valid JSON was already flushed to stdout. Accept parsed JSON if present.
-    if let Ok(parsed) = serde_json::from_str::<Value>(last_line) {
-        if parsed.is_object() {
-            return Ok(parsed);
+    async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let payload = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))
+        .map_err(|e| e.to_string())?;
+        {
+            let mut guard = self.stdin.lock().await;
+            let Some(stdin) = guard.as_mut() else {
+                self.pending.lock().await.remove(&id);
+                return Err("CodeBuddy ACP 未连接".into());
+            };
+            if let Err(e) = stdin.write_all(format!("{payload}\n").as_bytes()).await {
+                self.pending.lock().await.remove(&id);
+                return Err(format!("写入 CodeBuddy ACP 失败: {e}"));
+            }
+            let _ = stdin.flush().await;
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("CodeBuddy ACP 通道已关闭".into()),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(format!("CodeBuddy ACP 请求 {method} 超时 ({}s)", timeout.as_secs()))
+            }
         }
     }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = raw_out.trim().to_string();
-        let msg = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("WorkBuddy 桥接退出码 {:?}", output.status.code())
-        };
-        return Err(msg);
+    async fn initialize(&self) -> Result<Value, String> {
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "dev-epoch-workbench", "version": "1.0.0" }
+            }),
+            Duration::from_secs(20),
+        )
+        .await
     }
 
-    serde_json::from_str::<Value>(last_line)
-        .map_err(|e| format!("解析 WorkBuddy 返回结果失败：{e}"))
+    async fn close(mut self) {
+        *self.stdin.lock().await = None;
+        let _ = self.child.kill().await;
+    }
 }
 
 pub async fn test_workbuddy_provider(base_url: &str, model: &str) -> ProviderTestResult {
+    test_workbuddy_provider_with_key(base_url, model, "", None).await
+}
+
+pub async fn test_workbuddy_provider_with_key(
+    base_url: &str,
+    model: &str,
+    api_key: &str,
+    data_dir: Option<&Path>,
+) -> ProviderTestResult {
     let started = Instant::now();
-    let url = if base_url.trim().is_empty() {
-        "workbuddy://cn"
-    } else {
-        base_url.trim()
+    let region = WorkBuddyRegion::from_base_url(base_url);
+    let conn = match EphemeralAcpConn::spawn(region, api_key, data_dir, &[], None, true).await {
+        Ok(c) => c,
+        Err(err) => {
+            return ProviderTestResult {
+                ok: false,
+                models: vec![],
+                message: err.clone(),
+                latency_ms: started.elapsed().as_millis(),
+                error: Some(err),
+            }
+        }
     };
-    match run_workbuddy_json("test", json!({ "baseUrl": url, "model": model }), 25).await {
-        Ok(val) => {
-            let models: Vec<String> = val
-                .get("models")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let message = val
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("WorkBuddy 连接成功")
-                .to_string();
+
+    if let Err(err) = conn.initialize().await {
+        conn.close().await;
+        return ProviderTestResult {
+            ok: false,
+            models: vec![],
+            message: err.clone(),
+            latency_ms: started.elapsed().as_millis(),
+            error: Some(err),
+        };
+    }
+
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".into());
+    let new_res = conn
+        .request(
+            "session/new",
+            json!({ "cwd": cwd, "mcpServers": [] }),
+            Duration::from_secs(25),
+        )
+        .await;
+    conn.close().await;
+
+    match new_res {
+        Ok(loaded) => {
+            let models = extract_models_from_acp(&loaded, region);
+            let target = model.trim();
+            let message = if !target.is_empty() && !models.iter().any(|m| m == target) {
+                format!(
+                    "WorkBuddy 官方 ACP（{}）连接成功，发现 {} 个模型（默认模型「{target}」不在列表中，可从下拉替换）",
+                    region.label(),
+                    models.len()
+                )
+            } else {
+                format!(
+                    "WorkBuddy 官方 ACP（{}）连接成功，发现 {} 个可用模型（零 DSH 插件依赖）",
+                    region.label(),
+                    models.len()
+                )
+            };
             ProviderTestResult {
-                ok: val.get("ok").and_then(|v| v.as_bool()).unwrap_or(true),
+                ok: true,
                 models,
                 message,
                 latency_ms: started.elapsed().as_millis(),
                 error: None,
             }
         }
-        Err(err) => ProviderTestResult {
+        Err(e) if e.starts_with("AUTH_REQUIRED:") => {
+            let msg = format_auth_required_error(region);
+            ProviderTestResult {
+                ok: false,
+                models: region.fallback_models(),
+                message: msg.clone(),
+                latency_ms: started.elapsed().as_millis(),
+                error: Some(msg),
+            }
+        }
+        Err(e) => ProviderTestResult {
             ok: false,
             models: vec![],
-            message: err.clone(),
+            message: e.clone(),
             latency_ms: started.elapsed().as_millis(),
-            error: Some(err),
+            error: Some(e),
         },
+    }
+}
+
+/// Trigger official CodeBuddy ACP OAuth authentication for Domestic (`internal` / WeChat)
+/// or International (`external` / Google/GitHub) inside its isolated region config dir.
+pub async fn authenticate_workbuddy_region(
+    base_url: &str,
+    data_dir: Option<&Path>,
+) -> Result<Value, String> {
+    let region = WorkBuddyRegion::from_base_url(base_url);
+    let conn = EphemeralAcpConn::spawn(region, "", data_dir, &[], None, true).await?;
+    conn.initialize().await?;
+    let auth_res = conn
+        .request(
+            "authenticate",
+            json!({ "methodId": region.auth_method_id() }),
+            Duration::from_secs(180),
+        )
+        .await;
+    conn.close().await;
+    match auth_res {
+        Ok(val) => Ok(json!({
+            "ok": true,
+            "region": region.key(),
+            "methodId": region.auth_method_id(),
+            "message": format!("WorkBuddy 官方 ACP（{}）登录成功！", region.label()),
+            "detail": val
+        })),
+        Err(e) => Err(format!("WorkBuddy 官方 ACP（{}）登录失败：{e}", region.label())),
     }
 }
 
@@ -182,131 +656,325 @@ pub async fn probe_workbuddy_model(
     reasoning_effort: &str,
     provider_name: &str,
 ) -> Value {
-    let url = if base_url.trim().is_empty() {
-        "workbuddy://cn"
-    } else {
-        base_url.trim()
+    probe_workbuddy_model_with_key(base_url, model, reasoning_effort, provider_name, "", None).await
+}
+
+pub async fn probe_workbuddy_model_with_key(
+    base_url: &str,
+    model: &str,
+    reasoning_effort: &str,
+    provider_name: &str,
+    api_key: &str,
+    data_dir: Option<&Path>,
+) -> Value {
+    let target = model.trim();
+    if target.is_empty() {
+        return json!({ "ok": false, "engine": "openai", "error": "请填写要检测的 WorkBuddy 模型名称" });
+    }
+    let started = Instant::now();
+    let region = WorkBuddyRegion::from_base_url(base_url);
+    let mut extra = vec!["--model".into(), target.to_string()];
+    if !reasoning_effort.trim().is_empty() {
+        extra.push("--effort".into());
+        extra.push(reasoning_effort.trim().to_string());
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let conn = match EphemeralAcpConn::spawn(region, api_key, data_dir, &extra, Some(tx), true).await {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "engine": "openai", "model": target, "error": e }),
     };
-    match run_workbuddy_json(
-        "probe",
-        json!({
-            "baseUrl": url,
-            "model": model,
-            "reasoningEffort": reasoning_effort,
-            "providerName": provider_name
-        }),
-        30,
-    )
-    .await
+    if let Err(e) = conn.initialize().await {
+        conn.close().await;
+        return json!({ "ok": false, "engine": "openai", "model": target, "error": e });
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".into());
+    let loaded = match conn
+        .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }), Duration::from_secs(25))
+        .await
     {
-        Ok(val) => val,
-        Err(err) => json!({
+        Ok(v) => v,
+        Err(e) if e.starts_with("AUTH_REQUIRED:") => {
+            conn.close().await;
+            return json!({
+                "ok": false,
+                "engine": "openai",
+                "model": target,
+                "error": format_auth_required_error(region)
+            });
+        }
+        Err(e) => {
+            conn.close().await;
+            return json!({ "ok": false, "engine": "openai", "model": target, "error": e });
+        }
+    };
+    let sid = loaded.get("sessionId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let prompt_res = conn
+        .request(
+            "session/prompt",
+            json!({
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "Reply with OK" }]
+            }),
+            Duration::from_secs(30),
+        )
+        .await;
+    conn.close().await;
+
+    let mut reply = String::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let CodeBuddyEvent::Text(t) = ev {
+            reply.push_str(&t);
+        }
+    }
+    match prompt_res {
+        Ok(_) => {
+            let ms = started.elapsed().as_millis();
+            let prefix = if provider_name.is_empty() { String::new() } else { format!("{provider_name} · ") };
+            json!({
+                "ok": true,
+                "engine": "openai",
+                "model": target,
+                "durationMs": ms,
+                "reply": reply.trim().chars().take(80).collect::<String>(),
+                "message": format!("{prefix}WorkBuddy 官方 ACP 模型「{target}」可用（{ms}ms）")
+            })
+        }
+        Err(e) if e.starts_with("AUTH_REQUIRED:") => json!({
             "ok": false,
             "engine": "openai",
-            "model": model,
-            "error": err
+            "model": target,
+            "error": format_auth_required_error(region)
         }),
+        Err(e) => json!({ "ok": false, "engine": "openai", "model": target, "error": e }),
     }
 }
 
 pub async fn query_workbuddy_credits(provider_name: &str, base_url: &str) -> Value {
-    let url = if base_url.trim().is_empty() {
-        "workbuddy://cn"
-    } else {
-        base_url.trim()
-    };
-    match run_workbuddy_json("credits", json!({ "baseUrl": url }), 20).await {
-        Ok(val) => {
-            if let Some(c) = val.get("credits").filter(|v| v.is_object()) {
-                let total = c.get("total").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let formatted = c
-                    .get("formatted")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("{total:.2} 积分"));
-                let nickname = c.get("nickname").and_then(|v| v.as_str()).unwrap_or("");
-                let label = if nickname.is_empty() {
-                    provider_name.to_string()
-                } else {
-                    format!("{provider_name} · {nickname}")
-                };
-                return json!({
-                    "ok": true,
-                    "engine": "openai",
-                    "providerName": label,
-                    "fetchedAt": now_iso(),
-                    "balances": [{
-                        "currency": "积分",
-                        "total": formatted,
-                        "granted": "",
-                        "toppedUp": ""
-                    }]
-                });
-            }
-            json!({
-                "ok": false,
-                "engine": "openai",
-                "providerName": provider_name,
-                "message": "未能获取到 WorkBuddy 积分信息，请确认本机已登录 WorkBuddy"
-            })
-        }
-        Err(err) => json!({
-            "ok": false,
-            "engine": "openai",
-            "providerName": provider_name,
-            "message": err
-        }),
-    }
+    let region = WorkBuddyRegion::from_base_url(base_url);
+    json!({
+        "ok": false,
+        "engine": "openai",
+        "providerName": format!("{provider_name} ({})", region.label()),
+        "message": "已切换为官方 CodeBuddy ACP 直连（零 DSH 插件依赖）；官方 ACP 暂未暴露积分余额查询接口，请在 WorkBuddy 客户端或官网控制台查看积分。"
+    })
 }
 
-pub struct WorkBuddyChatProcess {
-    pub child: Child,
-    pub lines: tokio::io::Lines<BufReader<ChildStdout>>,
-}
-
-pub async fn spawn_workbuddy_chat_stream(
+/// Run a full streaming turn over official `@tencent-ai/codebuddy-code --acp`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_workbuddy_acp_prompt(
     base_url: &str,
-    body: &Value,
-) -> Result<WorkBuddyChatProcess, String> {
-    let script = resolve_workbuddy_cli_script()
-        .ok_or_else(|| "未找到 WorkBuddy 适配器脚本 scripts/workbuddy-cli.mjs".to_string())?;
-    let node_bin = resolve_node_binary();
-    let url = if base_url.trim().is_empty() {
-        "workbuddy://cn"
+    api_key: &str,
+    data_dir: Option<&Path>,
+    model: &str,
+    reasoning_effort: &str,
+    system_prompt: &str,
+    prompt: &str,
+    cwd: &str,
+    readonly_mode: bool,
+    mcp_servers: Vec<Value>,
+    existing_session_id: Option<&str>,
+    on_event: &mut (dyn FnMut(CodeBuddyEvent) + Send),
+) -> Result<(String, Option<Value>), String> {
+    let region = WorkBuddyRegion::from_base_url(base_url);
+    let mut extra: Vec<String> = Vec::new();
+    if !model.trim().is_empty() {
+        extra.push("--model".into());
+        extra.push(model.trim().to_string());
+    }
+    if !reasoning_effort.trim().is_empty() {
+        extra.push("--effort".into());
+        extra.push(reasoning_effort.trim().to_string());
+    }
+    if !system_prompt.trim().is_empty() {
+        extra.push("--append-system-prompt".into());
+        extra.push(system_prompt.trim().chars().take(12_000).collect());
+    }
+    if readonly_mode {
+        extra.push("--permission-mode".into());
+        extra.push("plan".into());
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let conn = EphemeralAcpConn::spawn(region, api_key, data_dir, &extra, Some(tx), readonly_mode).await?;
+    if let Err(e) = conn.initialize().await {
+        conn.close().await;
+        return Err(e);
+    }
+
+    let effective_cwd = if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
+        cwd.to_string()
     } else {
-        base_url.trim()
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| ".".into())
     };
 
-    let mut cmd = Command::new(&node_bin);
-    cmd.arg(&script)
-        .arg("chat")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动 WorkBuddy 对话桥接：{e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = json!({ "baseUrl": url, "body": body });
-        let encoded = serde_json::to_vec(&payload).unwrap_or_default();
-        stdin
-            .write_all(&encoded)
+    // Try resuming existing native ACP session if provided; fall back to `session/new` cleanly.
+    let mut active_cb_sid = String::new();
+    if let Some(prev_sid) = existing_session_id.filter(|s| !s.trim().is_empty()) {
+        if conn
+            .request(
+                "session/load",
+                json!({ "sessionId": prev_sid, "cwd": effective_cwd, "mcpServers": mcp_servers.clone() }),
+                Duration::from_secs(25),
+            )
             .await
-            .map_err(|e| format!("写入 WorkBuddy 请求失败：{e}"))?;
-        let _ = stdin.shutdown().await;
+            .is_ok()
+        {
+            active_cb_sid = prev_sid.to_string();
+        }
     }
-    let stdout = child.stdout.take().ok_or("无法读取 WorkBuddy 流式输出")?;
-    let lines = BufReader::new(stdout).lines();
-    Ok(WorkBuddyChatProcess { child, lines })
+    if active_cb_sid.is_empty() {
+        match conn
+            .request(
+                "session/new",
+                json!({ "cwd": effective_cwd, "mcpServers": mcp_servers }),
+                Duration::from_secs(25),
+            )
+            .await
+        {
+            Ok(loaded) => {
+                active_cb_sid = loaded
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            Err(e) if e.starts_with("AUTH_REQUIRED:") => {
+                conn.close().await;
+                return Err(format_auth_required_error(region));
+            }
+            Err(e) => {
+                conn.close().await;
+                return Err(e);
+            }
+        }
+    }
+
+    let sid_for_prompt = active_cb_sid.clone();
+    let prompt_text = prompt.to_string();
+    let (done_tx, mut done_rx) = oneshot::channel::<Result<Value, String>>();
+    let conn_arc = Arc::new(conn);
+    let conn_req = conn_arc.clone();
+    tokio::spawn(async move {
+        let res = conn_req
+            .request(
+                "session/prompt",
+                json!({
+                    "sessionId": sid_for_prompt,
+                    "prompt": [{ "type": "text", "text": prompt_text }]
+                }),
+                Duration::from_secs(600),
+            )
+            .await;
+        let _ = done_tx.send(res);
+    });
+
+    let mut usage: Option<Value> = None;
+    let prompt_result = loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                match ev {
+                    Some(CodeBuddyEvent::Usage(u)) => {
+                        let input_tok = u.get("inputTokens").or_else(|| u.get("used")).and_then(|v| v.as_u64()).unwrap_or(0);
+                        let output_tok = u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if input_tok + output_tok > 0 {
+                            usage = Some(json!({
+                                "inputTokens": input_tok,
+                                "outputTokens": output_tok,
+                                "totalTokens": input_tok + output_tok
+                            }));
+                        }
+                        on_event(CodeBuddyEvent::Usage(u));
+                    }
+                    Some(other) => on_event(other),
+                    None => {}
+                }
+            }
+            done = &mut done_rx => {
+                // Drain any buffered streaming events emitted right before RPC completion
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        CodeBuddyEvent::Usage(u) => {
+                            let input_tok = u.get("inputTokens").or_else(|| u.get("used")).and_then(|v| v.as_u64()).unwrap_or(0);
+                            let output_tok = u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if input_tok + output_tok > 0 {
+                                usage = Some(json!({
+                                    "inputTokens": input_tok,
+                                    "outputTokens": output_tok,
+                                    "totalTokens": input_tok + output_tok
+                                }));
+                            }
+                            on_event(CodeBuddyEvent::Usage(u));
+                        }
+                        other => on_event(other),
+                    }
+                }
+                break done.map_err(|_| "CodeBuddy ACP 响应通道关闭".to_string())?;
+            }
+        }
+    };
+
+    // Cleanly terminate ephemeral ACP child process
+    *conn_arc.stdin.lock().await = None;
+    drop(conn_arc);
+
+    match prompt_result {
+        Ok(res) => {
+            if usage.is_none() {
+                if let Some(u) = res.get("usage").filter(|v| v.is_object()) {
+                    let i = u.get("inputTokens").or_else(|| u.get("input_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+                    let o = u.get("outputTokens").or_else(|| u.get("output_tokens")).and_then(|v| v.as_u64()).unwrap_or(0);
+                    if i + o > 0 {
+                        usage = Some(json!({ "inputTokens": i, "outputTokens": o, "totalTokens": i + o }));
+                    }
+                }
+            }
+            Ok((active_cb_sid, usage))
+        }
+        Err(e) if e.starts_with("AUTH_REQUIRED:") => Err(format_auth_required_error(region)),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_dual_regions_and_isolates_config_dirs() {
+        let base = Path::new("C:/tmp/epoch-test");
+        assert_eq!(WorkBuddyRegion::from_base_url("workbuddy://cn"), WorkBuddyRegion::Cn);
+        assert_eq!(WorkBuddyRegion::from_base_url("workbuddy://global"), WorkBuddyRegion::Global);
+        assert_eq!(WorkBuddyRegion::from_base_url("workbuddy://intl"), WorkBuddyRegion::Global);
+        assert_eq!(WorkBuddyRegion::Cn.auth_method_id(), "internal");
+        assert_eq!(WorkBuddyRegion::Global.auth_method_id(), "external");
+        assert_ne!(
+            WorkBuddyRegion::Cn.config_dir(Some(base)),
+            WorkBuddyRegion::Global.config_dir(Some(base))
+        );
+    }
+
+    #[test]
+    fn extracts_models_from_acp_or_falls_back() {
+        let empty = json!({});
+        assert!(!extract_models_from_acp(&empty, WorkBuddyRegion::Cn).is_empty());
+        assert!(!extract_models_from_acp(&empty, WorkBuddyRegion::Global).is_empty());
+        let live = json!({
+            "models": {
+                "availableModels": [
+                    { "modelId": "deepseek-v4.1-flash" },
+                    { "id": "glm-5.3" }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_models_from_acp(&live, WorkBuddyRegion::Cn),
+            vec!["deepseek-v4.1-flash", "glm-5.3"]
+        );
+    }
 
     #[test]
     fn resolves_node_binary_non_empty() {

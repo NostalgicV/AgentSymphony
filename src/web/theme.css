@@ -921,6 +921,7 @@ body.wb-resizing-sidebar * {
   box-shadow: none;
 }
 
+.wb-side-foot .wb-settings-btn,
 .wb-side-foot .wb-theme-btn {
   flex: 0 0 auto;
   width: 32px;
@@ -8595,6 +8596,46 @@ ul.wb-md-list ul.wb-md-list ul.wb-md-list {
   align-items: end;
 }
 
+.wb-newchat-hub-grid.has-mode {
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 0.78fr) minmax(0, 0.82fr);
+}
+
+.wb-settings-dialog {
+  width: min(440px, calc(100vw - 32px));
+}
+
+.wb-settings-hint {
+  margin: -4px 0 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--st-ink-3);
+}
+
+.wb-move-project-dialog {
+  width: min(500px, calc(100vw - 32px));
+}
+
+.wb-move-project-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wb-move-cat-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-move-cwd-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--st-ink-2);
+  cursor: pointer;
+}
+
 .wb-newchat-hub-grid .wb-field {
   min-width: 0;
 }
@@ -12958,4 +12999,306 @@ ul.wb-md-list ul.wb-md-list ul.wb-md-list {
   padding: 0;
   overflow: hidden;
   box-shadow: 0 8px 24px rgba(15, 23, 42, 0.1);
+}
+
+/* ── Board Quick-Switch Tabs, Category Pills, Presets & Sidebar Board Shortcut ── */
+.bd-filterbar-multi {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding: 8px 14px;
+}
+.bd-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-height: 28px;
+}
+.bd-ws-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.bd-ws-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--st-border);
+  background: var(--st-bg-subtle);
+  color: var(--st-ink-2);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s;
+}
+.bd-ws-tab:hover {
+  color: var(--st-ink-1);
+  border-color: var(--st-accent-border);
+}
+.bd-ws-tab.active {
+  background: var(--st-accent);
+  border-color: var(--st-accent);
+  color: #fff;
+}
+.bd-ws-tab.active .bd-tab-cnt {
+  color: rgba(255, 255, 255, 0.85);
+}
+.bd-tab-name {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bd-tab-cnt {
+  font-size: 10.5px;
+  font-family: var(--st-font-mono);
+  color: var(--st-ink-3);
+}
+.bd-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.bd-tab-dot.warn { background: #f59e0b; }
+.bd-tab-dot.run { background: #6366f1; }
+.bd-ws-tab.active .bd-tab-dot.run { background: #fff; }
+
+.bd-other-alert {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 99px;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bd-other-alert.run {
+  border-color: var(--st-accent-border);
+  background: var(--st-accent-soft);
+  color: var(--st-accent);
+}
+[data-theme="dark"] .bd-other-alert { color: #fbbf24; }
+[data-theme="dark"] .bd-other-alert.run { color: var(--st-accent); }
+
+.bd-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.bd-preset-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 99px;
+  border: 1px dashed var(--st-border);
+  background: transparent;
+  color: var(--st-ink-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s;
+}
+.bd-preset-pill:hover {
+  border-style: solid;
+  border-color: var(--st-accent-border);
+  color: var(--st-ink-1);
+}
+.bd-preset-pill.active {
+  border-style: solid;
+  border-color: var(--st-accent-border);
+  background: var(--st-accent-soft);
+  color: var(--st-accent);
+  font-weight: 600;
+}
+.bd-preset-pill.add {
+  color: var(--st-ink-3);
+}
+.bd-saved-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  border-radius: 99px;
+  border: 1px solid var(--st-border);
+  background: var(--st-bg-subtle);
+  overflow: hidden;
+}
+.bd-saved-pill.active {
+  border-color: var(--st-accent-border);
+  background: var(--st-accent-soft);
+}
+.bd-saved-apply {
+  border: none;
+  background: transparent;
+  color: var(--st-ink-1);
+  font-size: 11.5px;
+  padding: 0 4px 0 9px;
+  height: 100%;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bd-saved-pill.active .bd-saved-apply {
+  color: var(--st-accent);
+  font-weight: 600;
+}
+.bd-saved-del {
+  border: none;
+  background: transparent;
+  color: var(--st-ink-3);
+  font-size: 12px;
+  padding: 0 6px 0 2px;
+  height: 100%;
+  cursor: pointer;
+}
+.bd-saved-del:hover { color: var(--st-bad-ink, #ef4444); }
+.bd-save-view-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.bd-save-view-inline input {
+  width: 96px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+  height: 24px;
+}
+
+.bd-cat-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.bd-filter-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Sidebar workspace header quick-board icon button */
+.wb-ws-quick-board {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--st-ink-3);
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.14s, background 0.14s, color 0.14s;
+}
+.wb-ws-quick-board svg {
+  width: 13px;
+  height: 13px;
+}
+.wb-ws-header-row:hover .wb-ws-quick-board,
+.wb-ws-quick-board:focus-visible {
+  opacity: 1;
+}
+.wb-ws-quick-board:hover {
+  background: var(--st-bg-hover);
+  color: var(--st-accent);
+}
+
+
+/* ==========================================================================
+   Settings Modal — Tabbed General + Models & Providers Workbench
+   ========================================================================== */
+.wb-settings-dialog-wide {
+  width: min(1040px, calc(100vw - 36px));
+  height: min(740px, calc(100vh - 44px));
+  max-height: calc(100vh - 44px);
+  display: flex;
+  flex-direction: column;
+  padding: 18px 20px;
+}
+
+.wb-settings-dialog-wide[open] {
+  display: flex;
+}
+
+.wb-settings-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.wb-settings-tabs {
+  align-self: flex-start;
+  margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.wb-settings-models-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.wb-models-settings {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.wb-models-cli-strip {
+  padding: 0;
+  border-bottom: none;
+  background: transparent;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.wb-models-reconnect-btn {
+  flex-shrink: 0;
+  align-self: center;
+}
+
+.wb-models-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--st-border);
+  flex-shrink: 0;
+}
+
+.wb-models-section-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--st-ink-1);
+}
+
+.wb-models-split {
+  flex: 1;
+  min-height: 0;
+  border: 1px solid var(--st-border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--st-bg-surface);
 }

@@ -21,6 +21,68 @@ const h = React.createElement;
 const BOARD_MODE_KEY = 'wb-board-view-mode';
 const BOARD_LAYOUT_KEY = 'wb-board-cat-layout';
 const DONE_COLLAPSED_KEY = 'wb-board-done-collapsed';
+const BOARD_FILTERS_KEY = 'wb-board-filters-v1';
+const BOARD_SAVED_VIEWS_KEY = 'wb-board-saved-views-v1';
+const MAX_INLINE_WORKSPACE_TABS = 6;
+
+const DEFAULT_FILTER_STATE = {
+  workspace: '',
+  category: '',
+  timeRange: 'all',
+  showArchived: false,
+  onlyActive: false,
+};
+
+function readJsonStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonStorage(key, val) {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch { /* ignore */ }
+}
+
+function readModeFilters(mode) {
+  const all = readJsonStorage(BOARD_FILTERS_KEY, {});
+  const entry = all && typeof all === 'object' ? all[mode] : null;
+  if (!entry || typeof entry !== 'object') return { ...DEFAULT_FILTER_STATE };
+  return {
+    workspace: typeof entry.workspace === 'string' ? entry.workspace : '',
+    category: typeof entry.category === 'string' ? entry.category : '',
+    timeRange: ['all', 'today', '7d', '30d'].includes(entry.timeRange) ? entry.timeRange : 'all',
+    showArchived: Boolean(entry.showArchived),
+    onlyActive: Boolean(entry.onlyActive),
+  };
+}
+
+function saveModeFilters(mode, filters) {
+  const all = readJsonStorage(BOARD_FILTERS_KEY, {});
+  const next = all && typeof all === 'object' ? { ...all } : {};
+  next[mode] = {
+    workspace: filters.workspace || '',
+    category: filters.category || '',
+    timeRange: filters.timeRange || 'all',
+    showArchived: Boolean(filters.showArchived),
+    onlyActive: Boolean(filters.onlyActive),
+  };
+  writeJsonStorage(BOARD_FILTERS_KEY, next);
+}
+
+export function readSavedBoardViews() {
+  const raw = readJsonStorage(BOARD_SAVED_VIEWS_KEY, []);
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(v => v && typeof v.id === 'string' && typeof v.name === 'string' && v.name.trim());
+}
+
+function normWsKey(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
 
 const COLOR_PRESETS = ['#ef4444', '#f59e0b', '#10b981', '#0ea5e9', '#6366f1', '#8b5cf6', '#ec4899', '#64748b'];
 
@@ -89,24 +151,55 @@ export function DualBoardView({
   onWorkspaceChange,
   onNewChat,
   onOpenSession,
+  onMoveProject,
   globalApprovals = [],
   globalQuestions = [],
 }) {
-  const [viewMode, setViewMode] = React.useState(() => {
+  const initialMode = (() => {
     const saved = selection.mode || readStorage(BOARD_MODE_KEY, 'status');
     return saved === 'category' ? 'category' : 'status';
-  });
+  })();
+  const explicitWorkspace = selection.workspace !== undefined
+    ? selection.workspace
+    : (selection.project !== undefined ? selection.project : undefined);
+  const initialFilters = (() => {
+    const persisted = readModeFilters(initialMode);
+    const hasExplicitWs = explicitWorkspace !== undefined;
+    const hasExplicitScope = Boolean(selection.explicitScope || hasExplicitWs || selection.category !== undefined);
+    const resolvedWs = hasExplicitWs
+      ? (explicitWorkspace || '')
+      : (selection.contextWorkspace || persisted.workspace || '');
+    const resolvedCat = selection.category !== undefined
+      ? (selection.category || '')
+      : (hasExplicitScope ? '' : persisted.category);
+    return {
+      workspace: resolvedWs,
+      category: resolvedCat,
+      timeRange: selection.timeRange !== undefined ? selection.timeRange : (hasExplicitScope ? 'all' : persisted.timeRange),
+      showArchived: selection.showArchived !== undefined ? Boolean(selection.showArchived) : (hasExplicitScope ? false : persisted.showArchived),
+      onlyActive: selection.onlyActive !== undefined
+        ? Boolean(selection.onlyActive)
+        : (hasExplicitScope ? false : persisted.onlyActive),
+    };
+  })();
+
+  const [viewMode, setViewMode] = React.useState(initialMode);
   const [catLayout, setCatLayout] = React.useState(() => (
     readStorage(BOARD_LAYOUT_KEY, 'columns') === 'list' ? 'list' : 'columns'
   ));
   const [doneCollapsed, setDoneCollapsed] = React.useState(() => readStorage(DONE_COLLAPSED_KEY, '0') === '1');
 
-  const [query, setQuery] = React.useState('');
-  const [workspace, setWorkspace] = React.useState(selection.workspace || '');
-  const [categoryFilter, setCategoryFilter] = React.useState(selection.category || '');
-  const [timeRange, setTimeRange] = React.useState('all');
-  const [showArchived, setShowArchived] = React.useState(false);
-  const [onlyActive, setOnlyActive] = React.useState(false);
+  const [query, setQuery] = React.useState(selection.query || '');
+  const [workspace, setWorkspace] = React.useState(initialFilters.workspace);
+  const [categoryFilter, setCategoryFilter] = React.useState(initialFilters.category);
+  const [timeRange, setTimeRange] = React.useState(initialFilters.timeRange);
+  const [showArchived, setShowArchived] = React.useState(initialFilters.showArchived);
+  const [onlyActive, setOnlyActive] = React.useState(initialFilters.onlyActive);
+
+  // Saved custom views
+  const [savedViews, setSavedViews] = React.useState(() => readSavedBoardViews());
+  const [savingView, setSavingView] = React.useState(false);
+  const [saveViewName, setSaveViewName] = React.useState('');
 
   const [selectedId, setSelectedId] = React.useState(selection.sessionId || null);
   const [notice, setNotice] = React.useState('');
@@ -152,9 +245,73 @@ export function DualBoardView({
     return () => document.removeEventListener('pointerdown', closeMenus);
   }, []);
 
+  // Persist per-mode filters whenever changed
+  React.useEffect(() => {
+    saveModeFilters(viewMode, { workspace, category: categoryFilter, timeRange, showArchived, onlyActive });
+  }, [viewMode, workspace, categoryFilter, timeRange, showArchived, onlyActive]);
+
   const switchMode = next => {
+    if (next === viewMode) return;
+    const savedNext = readModeFilters(next);
     setViewMode(next);
     writeStorage(BOARD_MODE_KEY, next);
+    // Keep current workspace if already narrowed; otherwise restore target mode's remembered workspace
+    if (!workspace && savedNext.workspace) setWorkspace(savedNext.workspace);
+    setCategoryFilter(savedNext.category);
+    setTimeRange(savedNext.timeRange);
+    setShowArchived(savedNext.showArchived);
+    setOnlyActive(savedNext.onlyActive);
+  };
+
+  const applyViewPreset = preset => {
+    if (!preset) return;
+    const nextMode = preset.mode === 'category' ? 'category' : 'status';
+    setViewMode(nextMode);
+    writeStorage(BOARD_MODE_KEY, nextMode);
+    const nextWs = preset.workspace !== undefined ? (preset.workspace || '') : workspace;
+    setWorkspace(nextWs);
+    setCategoryFilter(preset.category || '');
+    setTimeRange(preset.timeRange || 'all');
+    setShowArchived(Boolean(preset.showArchived));
+    setOnlyActive(Boolean(preset.onlyActive));
+    if (preset.query !== undefined) setQuery(preset.query || '');
+    if (nextWs) onWorkspaceChange?.(nextWs);
+    saveModeFilters(nextMode, {
+      workspace: nextWs,
+      category: preset.category || '',
+      timeRange: preset.timeRange || 'all',
+      showArchived: Boolean(preset.showArchived),
+      onlyActive: Boolean(preset.onlyActive),
+    });
+  };
+
+  const commitSaveView = () => {
+    const clean = saveViewName.trim().slice(0, 20);
+    if (!clean) return;
+    const next = [
+      ...savedViews.filter(v => v.name !== clean),
+      {
+        id: `view_${Date.now().toString(36)}`,
+        name: clean,
+        mode: viewMode,
+        workspace,
+        category: categoryFilter,
+        timeRange,
+        showArchived,
+        onlyActive,
+      },
+    ];
+    setSavedViews(next);
+    writeJsonStorage(BOARD_SAVED_VIEWS_KEY, next);
+    setSaveViewName('');
+    setSavingView(false);
+    setNotice(`已保存视图「${clean}」`);
+  };
+
+  const removeSavedView = id => {
+    const next = savedViews.filter(v => v.id !== id);
+    setSavedViews(next);
+    writeJsonStorage(BOARD_SAVED_VIEWS_KEY, next);
   };
 
   const switchCatLayout = next => {
@@ -184,6 +341,17 @@ export function DualBoardView({
   const isWsCustomized = Boolean(workspace && hasWorkspaceCategories(data?.store, workspace));
   const currentWsLabel = workspace ? shortWorkspaceName(workspace, data?.store?.projects) : '';
 
+  // Keep persisted workspace valid if deleted/renamed
+  React.useEffect(() => {
+    if (!workspace) return;
+    const wKey = normWsKey(workspace);
+    const existsInWs = workspaces.some(w => normWsKey(w.path) === wKey);
+    const existsInThreads = threads.some(t => normWsKey(t.cwd) === wKey);
+    if (workspaces.length > 0 && !existsInWs && !existsInThreads) {
+      setWorkspace('');
+    }
+  }, [workspace, workspaces, threads]);
+
   // Keep category filter valid when switching workspaces
   React.useEffect(() => {
     if (!categoryFilter || categoryFilter === UNCATEGORIZED_ID) return;
@@ -191,6 +359,72 @@ export function DualBoardView({
       setCategoryFilter('');
     }
   }, [categories, categoryFilter]);
+
+  // Per-workspace quick tab stats & cross-workspace urgent/running reminder
+  const workspaceTabStats = React.useMemo(() => {
+    const byKey = new Map();
+    for (const w of workspaces) {
+      byKey.set(normWsKey(w.path), { path: w.path, name: w.name || w.path, count: 0, running: 0, attention: 0, lastMs: 0 });
+    }
+    let allCount = 0;
+    let allRunning = 0;
+    let allAttention = 0;
+    for (const t of threads) {
+      if (!showArchived && t.isArchived) continue;
+      allCount += 1;
+      if (t.boardColumn === 'running') allRunning += 1;
+      if (t.boardColumn === 'attention') allAttention += 1;
+      const k = normWsKey(t.cwd);
+      if (!k) continue;
+      let st = byKey.get(k);
+      if (!st) {
+        st = { path: t.cwd, name: t.workspaceName || t.cwd, count: 0, running: 0, attention: 0, lastMs: 0 };
+        byKey.set(k, st);
+      }
+      st.count += 1;
+      if (t.boardColumn === 'running') st.running += 1;
+      if (t.boardColumn === 'attention') st.attention += 1;
+      st.lastMs = Math.max(st.lastMs, t.lastActiveAtMs || 0);
+    }
+    const list = [...byKey.values()].sort((a, b) => (
+      (b.attention - a.attention)
+      || (b.running - a.running)
+      || (b.count - a.count)
+      || (b.lastMs - a.lastMs)
+    ));
+    const curKey = normWsKey(workspace);
+    let otherActive = 0;
+    let otherAttention = 0;
+    if (curKey) {
+      for (const st of list) {
+        if (normWsKey(st.path) !== curKey) {
+          otherActive += st.running + st.attention;
+          otherAttention += st.attention;
+        }
+      }
+    }
+    return { list, allCount, allRunning, allAttention, otherActive, otherAttention };
+  }, [workspaces, threads, showArchived, workspace]);
+
+  // Per-category pill counts inside the active workspace scope
+  const categoryPillCounts = React.useMemo(() => {
+    const scopeList = filterBoardThreads(threads, { workspace, showArchived, timeRange });
+    const map = new Map();
+    let total = 0;
+    let uncat = 0;
+    for (const t of scopeList) {
+      total += 1;
+      if (t.category === UNCATEGORIZED_ID) uncat += 1;
+      else map.set(t.category, (map.get(t.category) || 0) + 1);
+    }
+    return { total, uncat, map };
+  }, [threads, workspace, showArchived, timeRange]);
+
+  const activePresetMatch = id => {
+    if (id === 'global-watch') return viewMode === 'status' && !workspace && !categoryFilter && onlyActive && !showArchived;
+    if (id === 'recent-7d') return viewMode === 'category' && timeRange === '7d' && !onlyActive && !showArchived;
+    return false;
+  };
 
   const openAddCategory = () => {
     setNewCatScope(workspace || '');
@@ -569,6 +803,18 @@ export function DualBoardView({
           className: 'bd-mini-btn primary',
           onClick: () => openChat(thread.id),
         }, '打开'),
+        onMoveProject ? h('button', {
+          type: 'button',
+          className: 'bd-mini-btn',
+          'data-board-move-project': thread.id,
+          title: '移动到其他项目',
+          onClick: () => onMoveProject({
+            id: thread.id,
+            title: thread.title,
+            cwd: thread.cwd,
+            engine: thread.engine,
+          }),
+        }, '移动') : null,
         thread.boardColumn !== 'done' && thread.boardColumn !== 'running' && thread.boardColumn !== 'attention'
           ? h('button', {
               type: 'button',
@@ -899,6 +1145,17 @@ export function DualBoardView({
           className: 'wb-btn wb-btn-sm',
           onClick: () => void updatePref(t.id, { archived: !t.isArchived, pinned: false }, t.isArchived ? '已恢复' : '已归档'),
         }, t.isArchived ? '取消归档' : '归档'),
+        onMoveProject ? h('button', {
+          type: 'button',
+          className: 'wb-btn wb-btn-sm',
+          'data-board-drawer-move': t.id,
+          onClick: () => onMoveProject({
+            id: t.id,
+            title: t.title,
+            cwd: t.cwd,
+            engine: t.engine,
+          }),
+        }, '移动项目') : null,
         onNewChat ? h('button', {
           type: 'button',
           className: 'wb-btn wb-btn-sm',
@@ -1004,60 +1261,186 @@ export function DualBoardView({
         onClick: () => void reload?.({ fresh: true }),
       }, '↻')),
 
-    // Filter bar
-    h('div', { className: 'bd-filterbar' },
-      h(StudioSelect, {
-        ariaLabel: '按工作区筛选',
-        value: workspace,
-        placeholder: '全部工作区',
-        options: [
-          { value: '', label: '全部工作区' },
-          ...workspaces.map(w => ({ value: w.path, label: w.name || w.path, sub: w.path })),
-        ],
-        onChange: val => { setWorkspace(val); if (val) onWorkspaceChange?.(val); },
-      }),
-      h(StudioSelect, {
-        ariaLabel: '按分类筛选',
-        value: categoryFilter,
-        placeholder: '全部分类',
-        options: [
-          { value: '', label: '全部分类' },
-          ...categories.map(c => ({ value: c.id, label: c.scopeLabel && !workspace ? `${c.name} (${c.scopeLabel})` : c.name })),
-          { value: UNCATEGORIZED_ID, label: '未分类' },
-        ],
-        onChange: setCategoryFilter,
-      }),
-      h(StudioSelect, {
-        ariaLabel: '按时间范围筛选',
-        value: timeRange,
-        placeholder: '全部时间',
-        options: [
-          { value: 'all', label: '全部时间' },
-          { value: 'today', label: '今天 (24h)' },
-          { value: '7d', label: '近 7 天' },
-          { value: '30d', label: '近 30 天' },
-        ],
-        onChange: setTimeRange,
-      }),
-      h('button', {
-        type: 'button',
-        className: `bd-chip-toggle ${onlyActive ? 'active' : ''}`,
-        onClick: () => setOnlyActive(v => !v),
-      }, `运行/待处理 ${counts.running + counts.attention}`),
-      h('button', {
-        type: 'button',
-        className: `bd-chip-toggle ${showArchived ? 'active' : ''}`,
-        onClick: () => setShowArchived(v => !v),
-      }, `含已归档 (${counts.archived})`),
-      isWsCustomized ? h('button', {
-        type: 'button',
-        className: 'wb-link-btn',
-        title: '清除该工作区的专属分类配置，重新继承默认模板',
-        onClick: () => void runCategory('reset', '', {}, workspace),
-      }, '恢复默认分类') : null,
-      hasFilters ? h('button', { type: 'button', className: 'wb-link-btn', onClick: clearFilters }, '重置筛选') : null,
-      h('span', { className: 'st-spacer' }),
-      h('span', { className: 'bd-result-count' }, `显示 ${filteredThreads.length} / ${totalScopeCount} 个对话`)),
+    // Filter bar (2 compact rows: Workspace Tabs + Saved Presets | Category Pills + Filters)
+    h('div', { className: 'bd-filterbar bd-filterbar-multi' },
+      // Row 1: Project quick-switch tabs + cross-workspace alert + saved view presets
+      h('div', { className: 'bd-filter-row' },
+        h('div', { className: 'bd-ws-tabs', role: 'tablist', 'aria-label': '工作区快速切换' },
+          h('button', {
+            type: 'button',
+            role: 'tab',
+            'aria-selected': !workspace,
+            className: `bd-ws-tab ${!workspace ? 'active' : ''}`,
+            'data-board-ws-tab': 'all',
+            onClick: () => { setWorkspace(''); },
+          },
+          '全部',
+          h('span', { className: 'bd-tab-cnt' }, String(workspaceTabStats.allCount))),
+          workspaceTabStats.list.slice(0, MAX_INLINE_WORKSPACE_TABS).map(ws => {
+            const active = normWsKey(workspace) === normWsKey(ws.path);
+            return h('button', {
+              key: ws.path,
+              type: 'button',
+              role: 'tab',
+              'aria-selected': active,
+              className: `bd-ws-tab ${active ? 'active' : ''}`,
+              'data-board-ws-tab': ws.path,
+              title: ws.path,
+              onClick: () => {
+                setWorkspace(ws.path);
+                onWorkspaceChange?.(ws.path);
+              },
+            },
+            ws.attention > 0
+              ? h('span', { className: 'bd-tab-dot warn', title: `${ws.attention} 个待处理` })
+              : ws.running > 0
+                ? h('span', { className: 'bd-tab-dot run', title: `${ws.running} 个运行中` })
+                : null,
+            h('span', { className: 'bd-tab-name' }, ws.name),
+            h('span', { className: 'bd-tab-cnt' }, String(ws.count)));
+          }),
+          workspaceTabStats.list.length > MAX_INLINE_WORKSPACE_TABS ? h(StudioSelect, {
+            ariaLabel: '更多工作区',
+            value: workspaceTabStats.list.slice(0, MAX_INLINE_WORKSPACE_TABS).some(w => normWsKey(w.path) === normWsKey(workspace)) ? '' : workspace,
+            placeholder: `更多 (${workspaceTabStats.list.length - MAX_INLINE_WORKSPACE_TABS})`,
+            options: workspaceTabStats.list.slice(MAX_INLINE_WORKSPACE_TABS).map(w => ({ value: w.path, label: `${w.name} (${w.count})`, sub: w.path })),
+            onChange: val => { setWorkspace(val); if (val) onWorkspaceChange?.(val); },
+          }) : null),
+
+        workspace && workspaceTabStats.otherActive > 0 ? h('button', {
+          type: 'button',
+          className: `bd-other-alert ${workspaceTabStats.otherAttention > 0 ? 'warn' : 'run'}`,
+          'data-board-other-alert': '1',
+          title: '其他工作区有活跃对话，点击查看全局',
+          onClick: () => applyViewPreset({ mode: 'status', workspace: '', category: '', onlyActive: true, showArchived: false }),
+        }, `其他项目 ${workspaceTabStats.otherActive} 项${workspaceTabStats.otherAttention > 0 ? '待处理' : '运行中'} · 查看`) : null,
+
+        h('span', { className: 'st-spacer' }),
+
+        // Presets & saved views
+        h('div', { className: 'bd-presets', 'aria-label': '常用视图预设' },
+          h('button', {
+            type: 'button',
+            className: `bd-preset-pill ${activePresetMatch('global-watch') ? 'active' : ''}`,
+            title: '全部工作区 + 仅运行/待处理',
+            onClick: () => applyViewPreset({ mode: 'status', workspace: '', category: '', timeRange: 'all', onlyActive: true, showArchived: false }),
+          }, '全局盯盘'),
+          h('button', {
+            type: 'button',
+            className: `bd-preset-pill ${activePresetMatch('recent-7d') ? 'active' : ''}`,
+            title: '按分类查看近 7 天活跃对话',
+            onClick: () => applyViewPreset({ mode: 'category', workspace, category: '', timeRange: '7d', onlyActive: false, showArchived: false }),
+          }, '近 7 天'),
+          savedViews.map(sv => {
+            const isMatch = viewMode === sv.mode
+              && normWsKey(workspace) === normWsKey(sv.workspace)
+              && categoryFilter === (sv.category || '')
+              && timeRange === (sv.timeRange || 'all')
+              && Boolean(showArchived) === Boolean(sv.showArchived)
+              && Boolean(onlyActive) === Boolean(sv.onlyActive);
+            return h('span', { key: sv.id, className: `bd-saved-pill ${isMatch ? 'active' : ''}` },
+              h('button', {
+                type: 'button',
+                className: 'bd-saved-apply',
+                'data-board-saved-view': sv.id,
+                onClick: () => applyViewPreset(sv),
+              }, sv.name),
+              h('button', {
+                type: 'button',
+                className: 'bd-saved-del',
+                title: `删除视图「${sv.name}」`,
+                onClick: e => { e.stopPropagation(); removeSavedView(sv.id); },
+              }, '×'));
+          }),
+          savingView ? h('span', { className: 'bd-save-view-inline' },
+            h('input', {
+              className: 'wb-input',
+              autoFocus: true,
+              placeholder: '视图名',
+              'aria-label': '保存视图名称',
+              value: saveViewName,
+              onChange: e => setSaveViewName(e.target.value),
+              onKeyDown: e => {
+                if (e.key === 'Escape') { setSavingView(false); setSaveViewName(''); }
+                if (e.key === 'Enter' && !e.nativeEvent?.isComposing) commitSaveView();
+              },
+            }),
+            h('button', { type: 'button', className: 'wb-btn wb-btn-primary wb-btn-sm', disabled: !saveViewName.trim(), onClick: commitSaveView }, '存'),
+            h('button', { type: 'button', className: 'wb-btn wb-btn-sm', onClick: () => { setSavingView(false); setSaveViewName(''); } }, '×'))
+            : h('button', {
+                type: 'button',
+                className: 'bd-preset-pill add',
+                'data-board-save-view': '1',
+                title: '保存当前筛选条件为常用视图',
+                onClick: () => setSavingView(true),
+              }, '+ 存视图'))),
+
+      // Row 2: Category quick pills + compact toggles + result count
+      h('div', { className: 'bd-filter-row' },
+        h('div', { className: 'bd-cat-pills', role: 'group', 'aria-label': '分类快速筛选' },
+          h('button', {
+            type: 'button',
+            className: `bd-chip-toggle ${!categoryFilter ? 'active' : ''}`,
+            onClick: () => setCategoryFilter(''),
+          }, `全部分类 ${categoryPillCounts.total}`),
+          categories.map(c => {
+            const cnt = categoryPillCounts.map.get(c.id) || 0;
+            const active = categoryFilter === c.id;
+            return h('button', {
+              key: c.id,
+              type: 'button',
+              className: `bd-chip-toggle ${active ? 'active' : ''}`,
+              'data-board-cat-pill': c.id,
+              style: active ? { borderColor: hexToRgba(c.color, 0.5), background: hexToRgba(c.color, 0.14), color: c.color } : undefined,
+              onClick: () => {
+                setCategoryFilter(prev => prev === c.id ? '' : c.id);
+              },
+            },
+            h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
+            !workspace && c.scopeLabel ? `${c.name} (${c.scopeLabel})` : c.name,
+            cnt > 0 ? h('span', { className: 'bd-tab-cnt' }, String(cnt)) : null);
+          }),
+          h('button', {
+            type: 'button',
+            className: `bd-chip-toggle ${categoryFilter === UNCATEGORIZED_ID ? 'active' : ''}`,
+            onClick: () => setCategoryFilter(prev => prev === UNCATEGORIZED_ID ? '' : UNCATEGORIZED_ID),
+          },
+          h('span', { className: 'bd-cat-dot', style: { background: UNCATEGORIZED_META.color } }),
+          `未分类 ${categoryPillCounts.uncat}`)),
+
+        h('span', { className: 'st-spacer' }),
+
+        h('div', { className: 'bd-filter-controls' },
+          h(StudioSelect, {
+            ariaLabel: '按时间范围筛选',
+            value: timeRange,
+            placeholder: '全部时间',
+            options: [
+              { value: 'all', label: '全部时间' },
+              { value: 'today', label: '今天 (24h)' },
+              { value: '7d', label: '近 7 天' },
+              { value: '30d', label: '近 30 天' },
+            ],
+            onChange: setTimeRange,
+          }),
+          h('button', {
+            type: 'button',
+            className: `bd-chip-toggle ${onlyActive ? 'active' : ''}`,
+            onClick: () => setOnlyActive(v => !v),
+          }, `运行/待处理 ${counts.running + counts.attention}`),
+          h('button', {
+            type: 'button',
+            className: `bd-chip-toggle ${showArchived ? 'active' : ''}`,
+            onClick: () => setShowArchived(v => !v),
+          }, `含已归档 (${counts.archived})`),
+          isWsCustomized ? h('button', {
+            type: 'button',
+            className: 'wb-link-btn',
+            title: '清除该工作区的专属分类配置，重新继承默认模板',
+            onClick: () => void runCategory('reset', '', {}, workspace),
+          }, '恢复默认') : null,
+          hasFilters ? h('button', { type: 'button', className: 'wb-link-btn', onClick: clearFilters }, '重置') : null,
+          h('span', { className: 'bd-result-count' }, `${filteredThreads.length}/${totalScopeCount}`)))),
 
     error ? h('div', { className: 'bd-alert err', role: 'alert' }, error) : null,
     notice ? h('div', { className: 'bd-alert ok', role: 'status' }, notice) : null,

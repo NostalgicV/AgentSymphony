@@ -16,8 +16,8 @@ export const PROVIDER_TEMPLATES = [
     apiFormat: 'workbuddy',
     baseUrl: 'workbuddy://cn',
     defaultModel: 'deepseek-v4.1-flash',
-    models: ['deepseek-v4.1-flash', 'deepseek-v4-pro', 'hy4flash-free', 'glm-5.4', 'minimax-m4', 'kimi-k3.1-pro'],
-    note: '复用本机 dsh-connect-workbuddy 与 WorkBuddy 登录态（免填 Key，支持 21 个模型与积分查询）',
+    models: ['deepseek-v4.1-flash', 'default-model', 'fast-model', 'balanced-model', 'deep-model', 'hy4', 'glm-5.3', 'kimi-k3'],
+    note: '直连腾讯官方 @tencent-ai/codebuddy-code --acp（国内版 · 微信登录，零 DSH 插件依赖）',
   },
   {
     key: 'workbuddy-global',
@@ -25,8 +25,8 @@ export const PROVIDER_TEMPLATES = [
     apiFormat: 'workbuddy',
     baseUrl: 'workbuddy://global',
     defaultModel: 'balanced-model',
-    models: ['fast-model', 'balanced-model', 'deep-model'],
-    note: '复用本机 dsh-connect-workbuddy 国际版登录态（免填 Key）',
+    models: ['balanced-model', 'fast-model', 'deep-model', 'primary-model', 'gpt-6-astra', 'gpt-5.6-sol', 'gemini-3.5-flash'],
+    note: '直连腾讯官方 @tencent-ai/codebuddy-code --acp（国际版 · Google/GitHub 登录，独立配置目录互不覆盖）',
   },
   {
     key: 'deepseek-official',

@@ -22,7 +22,9 @@ use epoch_providers::mcp_pool::{
 use epoch_providers::openai_compat::{
     normalize_api_format, normalize_custom_headers, provider_secret_key, test_openai_provider,
 };
-use epoch_providers::workbuddy::test_workbuddy_provider;
+use epoch_providers::workbuddy::{
+    authenticate_workbuddy_region, test_workbuddy_provider_with_key,
+};
 
 use crate::{check_api_auth, AppState};
 
@@ -671,7 +673,13 @@ pub async fn handle_test_provider(
         .unwrap_or_default();
 
     let res = if api_format == "workbuddy" {
-        let wb_res = test_workbuddy_provider(&base_url, &model).await;
+        let wb_res = test_workbuddy_provider_with_key(
+            &base_url,
+            &model,
+            &api_key,
+            Some(&state.runtime.data_dir),
+        )
+        .await;
         if !wb_res.ok {
             return bad_req(wb_res.error.unwrap_or(wb_res.message));
         }
@@ -708,6 +716,24 @@ pub async fn handle_test_provider(
         }
     }
     Json(res).into_response()
+}
+
+pub async fn handle_workbuddy_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_api_auth(&headers, &state.token) {
+        return resp;
+    }
+    let base_url = input
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("workbuddy://cn");
+    match authenticate_workbuddy_region(base_url, Some(&state.runtime.data_dir)).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => bad_req(e),
+    }
 }
 
 pub async fn handle_save_mcp_server(

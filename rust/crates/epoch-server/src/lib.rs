@@ -488,6 +488,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/provider", post(routes_phase2::handle_save_provider))
         .route("/api/provider/delete", post(routes_phase2::handle_delete_provider))
         .route("/api/provider/test", post(routes_phase2::handle_test_provider))
+        .route("/api/provider/workbuddy/login", post(routes_phase2::handle_workbuddy_login))
         .route("/api/mcp-server", post(routes_phase2::handle_save_mcp_server))
         .route("/api/mcp-server/delete", post(routes_phase2::handle_delete_mcp_server))
         .route("/api/mcp-server/test", post(routes_phase2::handle_test_mcp_server))
@@ -518,6 +519,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/bind", post(routes_runtime::handle_bind))
         .route("/api/fork-record", post(routes_runtime::handle_fork_record))
         .route("/api/categories", post(routes_runtime::handle_categories))
+        .route("/api/settings", post(routes_runtime::handle_settings))
         .route("/api/session/pref", post(routes_phase2::handle_session_pref))
         .route("/api/operations", get(routes_phase2::handle_get_operations))
         .route("/api/merge_context", get(routes_phase2::handle_get_merge_context))
@@ -531,6 +533,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/session/merge", post(routes_runtime::handle_session_merge))
         .route("/api/session/recover", post(routes_runtime::handle_session_recover))
         .route("/api/session/rename", post(routes_runtime::handle_session_rename))
+        .route("/api/session/move-project", post(routes_runtime::handle_session_move_project))
         .route("/api/session/delete", post(routes_runtime::handle_session_delete))
         .route("/api/session/open", post(routes_runtime::handle_session_open))
         // Live Chat, Steering, Approvals, Questions, Model

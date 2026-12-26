@@ -39,7 +39,7 @@ use epoch_providers::openai_compat::{
     normalize_api_format, normalize_custom_headers, provider_secret_key, test_openai_provider,
 };
 use epoch_providers::runtime::{new_uuid_like, parse_session_key};
-use epoch_providers::workbuddy::probe_workbuddy_model;
+use epoch_providers::workbuddy::probe_workbuddy_model_with_key;
 
 use crate::routes_assembly::apply_session_assembly_core;
 use crate::{check_api_auth, AppState, LiveDelegation};
@@ -1039,6 +1039,58 @@ pub async fn handle_get_conversation(
 // Board Categories, Bind, Fork Record, Import Store
 // =========================================================================
 
+pub fn resolve_default_permission_mode(input: &Value, store: &Value) -> String {
+    if let Some(explicit) = input
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_string();
+    }
+    store
+        .get("settings")
+        .and_then(|s| s.get("defaultPermissionMode"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub async fn handle_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_api_auth(&headers, &state.token) {
+        return resp;
+    }
+    match state.store.update_store(|store| {
+        if !store.get("settings").map(|v| v.is_object()).unwrap_or(false) {
+            store["settings"] = json!({});
+        }
+        if let Some(mode) = body.get("defaultPermissionMode").and_then(|v| v.as_str()) {
+            let clean = mode.trim();
+            if clean.is_empty() {
+                if let Some(obj) = store["settings"].as_object_mut() {
+                    obj.remove("defaultPermissionMode");
+                }
+            } else {
+                store["settings"]["defaultPermissionMode"] = json!(clean);
+            }
+        }
+        Ok(store["settings"].clone())
+    }) {
+        Ok(settings) => {
+            state
+                .event_bus
+                .emit(json!({ "type": "catalog.updated", "reason": "settings" }));
+            Json(json!({ "ok": true, "settings": settings })).into_response()
+        }
+        Err(e) => bad_req(e.to_string()),
+    }
+}
+
 pub async fn handle_categories(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1366,7 +1418,15 @@ pub async fn handle_test_agent(
                     .or_else(|| existing.as_ref().and_then(|e| e.get("reasoningEffort")).and_then(|v| v.as_str()))
                     .unwrap_or("");
                 let pname = p.get("name").and_then(|v| v.as_str()).unwrap_or("WorkBuddy");
-                let res = probe_workbuddy_model(base_url, target_model, effort, pname).await;
+                let res = probe_workbuddy_model_with_key(
+                    base_url,
+                    target_model,
+                    effort,
+                    pname,
+                    &api_key,
+                    Some(&state.runtime.data_dir),
+                )
+                .await;
                 return Json(res).into_response();
             }
             let res = test_openai_provider(base_url, &api_key, target_model, api_fmt, &custom_headers).await;
@@ -1623,11 +1683,17 @@ pub async fn handle_session_create(
     let orch_id = initial_asm.preset_id.clone();
     let orch_enabled = initial_asm.mode != "off";
 
+    let snap_settings = state.store.read_fresh_snapshot().unwrap_or_else(|_| json!({}));
+    let eff_mode = resolve_default_permission_mode(&input, &snap_settings);
+
     let mut create_opts = input.clone();
     create_opts["cwd"] = json!(project);
     create_opts["title"] = json!(name);
     create_opts["orchestratorEnabled"] = json!(orch_enabled);
     create_opts["orchestratorId"] = json!(orch_id);
+    if !eff_mode.is_empty() {
+        create_opts["mode"] = json!(eff_mode);
+    }
 
     let child_id = match state.runtime.create_session(&create_opts).await {
         Ok(id) => id,
@@ -1717,6 +1783,9 @@ pub async fn handle_session_create(
         }
         if !name.is_empty() && name != "新对话" {
             store["sessionPrefs"][&child_id]["title"] = json!(name);
+        }
+        if prov == "agy" && !eff_mode.is_empty() {
+            store["sessionPrefs"][&child_id]["config"]["mode"] = json!(eff_mode);
         }
         if let Some(cat) = input.get("category").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "uncategorized") {
             store["sessionPrefs"][&child_id]["category"] = json!(cat);
@@ -2374,6 +2443,182 @@ pub async fn handle_session_rename(
     });
     state.event_bus.emit(json!({ "type": "catalog.updated", "reason": "rename", "sessionId": sid }));
     Json(json!({ "ok": true, "title": clean })).into_response()
+}
+
+pub fn move_session_project_in_store(
+    store: &mut Value,
+    session_id: &str,
+    target_project: &str,
+    category: Option<&str>,
+) -> (String, Vec<String>, bool) {
+    if !store.get("projects").map(|v| v.is_object()).unwrap_or(false) {
+        store["projects"] = json!({});
+    }
+    if store["projects"].get(target_project).is_none() {
+        let name = target_project
+            .trim_end_matches(|c| c == '\\' || c == '/')
+            .rsplit(|c| c == '\\' || c == '/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(target_project);
+        store["projects"][target_project] = json!({
+            "path": target_project,
+            "name": name,
+            "versions": [],
+            "createdAt": now_iso_utc()
+        });
+    }
+    if !store.get("sessions").map(|v| v.is_object()).unwrap_or(false) {
+        store["sessions"] = json!({});
+    }
+    if !store.get("sessionPrefs").map(|v| v.is_object()).unwrap_or(false) {
+        store["sessionPrefs"] = json!({});
+    }
+
+    let outer_id = resolve_outer_session_id(store, session_id);
+    let (prov, host, nid) = parse_session_key(&outer_id);
+
+    // Collect hidden relay backend slots so codex/openai cwd sync covers all slots
+    let mut slot_ids: Vec<String> = vec![outer_id.clone()];
+    if let Some(slots) = store["sessions"]
+        .get(&outer_id)
+        .and_then(|b| b.get("backendSlots"))
+        .and_then(|v| v.as_object())
+    {
+        for v in slots.values() {
+            if let Some(sid) = v.as_str().filter(|s| !s.is_empty()) {
+                if !slot_ids.contains(&sid.to_string()) {
+                    slot_ids.push(sid.to_string());
+                }
+            }
+        }
+    }
+    let has_agy = slot_ids.iter().any(|sid| parse_session_key(sid).0 == "agy");
+
+    // In-place update: preserve acceptance, assembly, activeBackend, backendSlots, relaySegments, forkFrom, etc.
+    let mut rec = store["sessions"]
+        .get(&outer_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            json!({
+                "ref": { "provider": prov, "hostId": host, "nativeId": nid },
+                "labels": [],
+                "note": ""
+            })
+        });
+    rec["project"] = json!(target_project);
+    rec["versions"] = json!([]);
+    rec["tasks"] = json!([]);
+    rec["boundAt"] = json!(now_iso_utc());
+
+    // Refresh deferred rule injection for Antigravity sessions so the next turn picks up target project rules
+    if prov == "agy" {
+        let resolved = resolve_project_active_rules(store, target_project);
+        let rules_arr = resolved
+            .get("rules")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !rules_arr.is_empty() {
+            let mut md = String::from("# 项目生效规则（请严格遵守）\n");
+            for r in &rules_arr {
+                let t = r.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let c = r.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !c.is_empty() {
+                    md.push_str(&format!("\n## {t}\n{c}\n"));
+                }
+            }
+            rec["pendingRuleResource"] = json!({
+                "uri": "dev-epoch://active-rules.md",
+                "name": "active-rules.md",
+                "mimeType": "text/markdown",
+                "text": md
+            });
+        } else if let Some(obj) = rec.as_object_mut() {
+            obj.remove("pendingRuleResource");
+        }
+    }
+
+    store["sessions"][&outer_id] = rec;
+
+    if let Some(cat_raw) = category {
+        let cat = cat_raw.trim();
+        if !store["sessionPrefs"].get(&outer_id).map(|v| v.is_object()).unwrap_or(false) {
+            store["sessionPrefs"][&outer_id] = json!({});
+        }
+        if cat.is_empty() || cat == "uncategorized" {
+            if let Some(obj) = store["sessionPrefs"][&outer_id].as_object_mut() {
+                obj.remove("category");
+            }
+        } else {
+            store["sessionPrefs"][&outer_id]["category"] = json!(cat);
+        }
+    }
+
+    (outer_id, slot_ids, has_agy)
+}
+
+pub async fn handle_session_move_project(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_api_auth(&headers, &state.token) {
+        return resp;
+    }
+    let session_id = match safe_key(input.get("sessionId").and_then(|v| v.as_str()).unwrap_or("")) {
+        Ok(k) if !k.is_empty() => k,
+        _ => return bad_req("缺少 sessionId"),
+    };
+    let target_project = input
+        .get("targetProject")
+        .or_else(|| input.get("project"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if target_project.is_empty() {
+        return bad_req("请选择目标项目路径");
+    }
+    let sync_cwd = input.get("syncCwd").and_then(|v| v.as_bool()).unwrap_or(true);
+    let category = input.get("category").and_then(|v| v.as_str()).map(String::from);
+
+    let (outer_id, slot_ids, has_agy) = match state.store.update_store(|store| {
+        Ok(move_session_project_in_store(
+            store,
+            &session_id,
+            &target_project,
+            category.as_deref(),
+        ))
+    }) {
+        Ok(res) => res,
+        Err(e) => return bad_req(e.to_string()),
+    };
+
+    let mut synced_cwd_count = 0usize;
+    if sync_cwd {
+        for sid in &slot_ids {
+            if state.runtime.update_session_cwd(sid, &target_project).await {
+                synced_cwd_count += 1;
+            }
+        }
+    }
+
+    state.event_bus.emit(json!({
+        "type": "catalog.updated",
+        "reason": "move-project",
+        "sessionId": outer_id,
+        "project": target_project
+    }));
+
+    Json(json!({
+        "ok": true,
+        "sessionId": outer_id,
+        "project": target_project,
+        "syncedCwdCount": synced_cwd_count,
+        "agyCwdFixed": has_agy
+    }))
+    .into_response()
 }
 
 pub async fn handle_session_delete(
@@ -4774,5 +5019,67 @@ mod acceptance_tests {
         );
         assert_eq!(out[2]["kind"], "assembly_divider");
         assert_eq!(out[5]["kind"], "assembly_divider");
+    }
+
+    #[test]
+    fn move_session_project_preserves_state_clears_old_versions_and_updates_category() {
+        let mut store = json!({
+            "projects": {
+                "D:\\ProjA": { "path": "D:\\ProjA", "name": "ProjA", "versions": [{ "id": "v1" }] }
+            },
+            "sessions": {
+                "codex:local:s1": {
+                    "project": "D:\\ProjA",
+                    "versions": ["v1"],
+                    "tasks": ["t1"],
+                    "acceptance": { "summary": "ok", "items": [{ "id": "i1", "label": "a", "status": "passed" }] },
+                    "assembly": { "mode": "preset", "presetId": "orch-1" },
+                    "activeBackend": { "sessionId": "openai:local:slot1", "engine": "openai" },
+                    "backendSlots": { "openai:p1": "openai:local:slot1" },
+                    "relaySegments": [{ "fromSessionId": "codex:local:s1", "toSessionId": "openai:local:slot1" }],
+                    "orchestratorEnabled": true,
+                    "orchestratorId": "orch-1"
+                },
+                "openai:local:slot1": {
+                    "hiddenByRelay": true,
+                    "relayHostId": "codex:local:s1"
+                }
+            },
+            "sessionPrefs": {
+                "codex:local:s1": { "title": "重要对话", "category": "old-cat" }
+            }
+        });
+        let (outer, slots, has_agy) = move_session_project_in_store(
+            &mut store,
+            "openai:local:slot1",
+            "D:\\ProjB",
+            Some("new-cat"),
+        );
+        assert_eq!(outer, "codex:local:s1");
+        assert_eq!(has_agy, false);
+        assert!(slots.contains(&"codex:local:s1".to_string()));
+        assert!(slots.contains(&"openai:local:slot1".to_string()));
+        let rec = &store["sessions"]["codex:local:s1"];
+        assert_eq!(rec["project"], "D:\\ProjB");
+        assert_eq!(rec["versions"], json!([]));
+        assert_eq!(rec["tasks"], json!([]));
+        assert_eq!(rec["acceptance"]["summary"], "ok");
+        assert_eq!(rec["assembly"]["presetId"], "orch-1");
+        assert_eq!(rec["activeBackend"]["sessionId"], "openai:local:slot1");
+        assert_eq!(rec["relaySegments"].as_array().unwrap().len(), 1);
+        assert_eq!(store["sessionPrefs"]["codex:local:s1"]["category"], "new-cat");
+        assert_eq!(store["sessionPrefs"]["codex:local:s1"]["title"], "重要对话");
+        assert_eq!(store["projects"]["D:\\ProjB"]["name"], "ProjB");
+    }
+
+    #[test]
+    fn resolves_effective_permission_mode_with_default_fallback() {
+        let store = json!({ "settings": { "defaultPermissionMode": "auto" } });
+        assert_eq!(resolve_default_permission_mode(&json!({}), &store), "auto");
+        assert_eq!(
+            resolve_default_permission_mode(&json!({ "mode": "plan" }), &store),
+            "plan"
+        );
+        assert_eq!(resolve_default_permission_mode(&json!({}), &json!({})), "");
     }
 }

@@ -1213,7 +1213,7 @@ function OutlineDrawer({ turns, activeTurnId, onJumpTurn, onExport, onClose }) {
       }, '导出 Markdown 笔记')));
 }
 
-export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQuestions = null, navTarget = null, onConsumeNavTarget, onOpenInGraph, onOpenMerge, onOpenRules, onOpenOrchestrator, onReloadAll, onSwitchSession, onSessionStateChange }) {
+export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQuestions = null, navTarget = null, onConsumeNavTarget, onOpenInGraph, onOpenBoard, onOpenMerge, onOpenRules, onOpenOrchestrator, onMoveProject, onReloadAll, onSwitchSession, onSessionStateChange }) {
   const [conv, setConv] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState('');
@@ -2850,6 +2850,35 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
                     },
                   }, opt.label))),
                 h('div', { className: 'wb-cat-pop-divider' }),
+                onOpenBoard ? h('button', {
+                  type: 'button',
+                  className: 'wb-btn wb-btn-sm',
+                  style: { width: '100%' },
+                  'data-chat-cat-open-board': '1',
+                  onClick: () => {
+                    setCatPopoverOpen(false);
+                    onOpenBoard({
+                      workspace: convCwd,
+                      category: curCatId,
+                      mode: 'category',
+                    });
+                  },
+                }, `在看板查看「${curCat.name}」`) : null,
+                onMoveProject ? h('button', {
+                  type: 'button',
+                  className: 'wb-btn wb-btn-sm',
+                  style: { width: '100%', marginTop: 6 },
+                  'data-chat-move-project': '1',
+                  onClick: () => {
+                    setCatPopoverOpen(false);
+                    onMoveProject({
+                      id: sessionId,
+                      title: conv?.title || pref.title || '未命名对话',
+                      cwd: conv?.cwd || convCwd,
+                      engine: conv?.engine || sessionId.split(':')[0],
+                    });
+                  },
+                }, '移动到其他项目…') : null,
                 h('button', {
                   type: 'button',
                   className: 'wb-btn wb-btn-sm',

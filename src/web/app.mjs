@@ -2480,6 +2480,7 @@ export function EpochApp({
 	onViewChange,
 	onNewChat,
 	onOpenSession,
+	onMoveProject,
 	onDataChange,
 	globalApprovals = [],
 	globalQuestions = [],
@@ -2520,7 +2521,14 @@ export function EpochApp({
 	}).map(el => el.getAttribute('data-epoch-session-id'))), []);
 
 	const navigate = (next) => {
-		if (next.kind === 'board' && next.project === undefined && activeWorkspace) next = { ...next, project: activeWorkspace };
+		if (next.kind === 'board') {
+			const explicitWs = next.workspace ?? next.project;
+			if (explicitWs !== undefined) {
+				next = { ...next, workspace: explicitWs, explicitScope: true };
+			} else if (activeWorkspace && !next.contextWorkspace && !next.explicitScope) {
+				next = { ...next, contextWorkspace: activeWorkspace };
+			}
+		}
 		if (next.kind === 'canvas' && next.workspace === undefined && activeWorkspace) next = { ...next, workspace: activeWorkspace };
 		if (next.kind === 'canvas' && next.canvas === undefined) next = { ...next, canvas: canvasMemory.current };
 		if (next.project !== undefined || next.workspace !== undefined) setActiveWorkspace(next.project ?? next.workspace);
@@ -2551,6 +2559,7 @@ export function EpochApp({
 					onWorkspaceChange: setActiveWorkspace,
 					onNewChat,
 					onOpenSession,
+					onMoveProject,
 					globalApprovals,
 					globalQuestions,
 				})

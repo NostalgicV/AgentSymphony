@@ -43,7 +43,7 @@ use crate::openai_compat::{
     ThinkTagSplitter,
 };
 use crate::quota::{query_agy_quota, query_deepseek_balance, resolve_agy_binary};
-use crate::workbuddy::{query_workbuddy_credits, spawn_workbuddy_chat_stream};
+use crate::workbuddy::{query_workbuddy_credits, run_workbuddy_acp_prompt, CodeBuddyEvent};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -372,9 +372,11 @@ pub fn elicitation_schema_to_questions(params: &Value) -> Value {
         }]);
     };
 
-    let required_set: HashSet<String> = schema
+    let required_arr = schema
         .and_then(|s| s.get("required"))
-        .and_then(|v| v.as_array())
+        .and_then(|v| v.as_array());
+    let has_required_field = required_arr.is_some();
+    let required_set: HashSet<String> = required_arr
         .map(|a| {
             a.iter()
                 .filter_map(|x| x.as_str().map(String::from))
@@ -382,7 +384,8 @@ pub fn elicitation_schema_to_questions(params: &Value) -> Value {
         })
         .unwrap_or_default();
 
-    let mut questions = Vec::with_capacity(props.len());
+    let mut questions: Vec<Value> = Vec::with_capacity(props.len());
+    let mut companion_others: Vec<(String, String, String)> = Vec::new(); // (other_key, target_desc_low, base_key)
     for (key, prop) in props {
         let ptype = prop
             .get("type")
@@ -458,6 +461,30 @@ pub fn elicitation_schema_to_questions(params: &Value) -> Value {
 
         let prop_title = prop.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
         let prop_desc = prop.get("description").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let desc_low = prop_desc.to_lowercase();
+
+        // Detect ACP companion "Other" optional free-form fields (e.g. `q1_other` with
+        // title="Other", description="Optional free-form answer to: <parent question>")
+        // so we fold them into the parent question's built-in "+ 其他" input instead of
+        // rendering bogus extra required questions.
+        if options.is_empty()
+            && !is_array
+            && (desc_low.starts_with("optional free-form answer to:")
+                || (prop_title.eq_ignore_ascii_case("other") && desc_low.contains("optional")))
+        {
+            let target_q = prop_desc
+                .split_once(':')
+                .map(|(_, rest)| rest.trim().to_lowercase())
+                .unwrap_or_default();
+            let base_key = key
+                .strip_suffix("_other")
+                .or_else(|| key.strip_suffix("_custom"))
+                .unwrap_or("")
+                .to_string();
+            companion_others.push((key.clone(), target_q, base_key));
+            continue;
+        }
+
         let question_text = if !prop_title.is_empty() {
             prop_title
         } else if !prop_desc.is_empty() {
@@ -475,6 +502,14 @@ pub fn elicitation_schema_to_questions(params: &Value) -> Value {
         } else {
             ptype
         };
+        let is_optional_hint = desc_low.starts_with("optional ")
+            || desc_low.starts_with("optional:")
+            || prop_desc.starts_with("可选");
+        let is_required = if has_required_field {
+            required_set.contains(key)
+        } else {
+            !is_optional_hint
+        };
         questions.push(json!({
             "id": key,
             "question": question_text,
@@ -483,9 +518,37 @@ pub fn elicitation_schema_to_questions(params: &Value) -> Value {
             "allowCustom": ptype != "boolean",
             "freeTextOnly": options.is_empty(),
             "inputType": input_type,
-            "required": required_set.is_empty() || required_set.contains(key),
+            "required": is_required,
             "options": options
         }));
+    }
+
+    // Attach each companion "Other" field to its matching parent question; if unmatched, keep as optional.
+    for (other_key, target_q, base_key) in companion_others {
+        let matched_idx = questions.iter().position(|q| {
+            let qid = q.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let qtxt = q.get("question").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+            (!base_key.is_empty() && qid == base_key)
+                || (!target_q.is_empty() && (qtxt == target_q || qtxt.starts_with(&target_q) || target_q.starts_with(&qtxt)))
+        });
+        if let Some(idx) = matched_idx {
+            if let Some(obj) = questions[idx].as_object_mut() {
+                obj.insert("otherFieldId".into(), json!(other_key));
+                obj.insert("allowCustom".into(), json!(true));
+            }
+        } else {
+            questions.push(json!({
+                "id": other_key,
+                "question": "其他补充说明",
+                "description": "",
+                "multiSelect": false,
+                "allowCustom": true,
+                "freeTextOnly": true,
+                "inputType": "string",
+                "required": false,
+                "options": []
+            }));
+        }
     }
     Value::Array(questions)
 }
@@ -511,6 +574,7 @@ pub fn map_answers_to_elicitation_content(questions: &Value, raw_answers: Option
         let multi = q.get("multiSelect").and_then(|v| v.as_bool()).unwrap_or(false);
         let free_only = q.get("freeTextOnly").and_then(|v| v.as_bool()).unwrap_or(false);
         let input_type = q.get("inputType").and_then(|v| v.as_str()).unwrap_or("string");
+        let other_field_id = q.get("otherFieldId").and_then(|v| v.as_str()).unwrap_or("");
         let custom = ans
             .get("custom")
             .and_then(|v| v.as_str())
@@ -523,7 +587,11 @@ pub fn map_answers_to_elicitation_content(questions: &Value, raw_answers: Option
                 .cloned()
                 .unwrap_or_default();
             if !custom.is_empty() {
-                list.push(json!(custom));
+                if !other_field_id.is_empty() {
+                    content.insert(other_field_id.to_string(), json!(custom));
+                } else {
+                    list.push(json!(custom));
+                }
             }
             content.insert(qid.to_string(), Value::Array(list));
         } else if free_only {
@@ -555,7 +623,14 @@ pub fn map_answers_to_elicitation_content(questions: &Value, raw_answers: Option
             }
             content.insert(qid.to_string(), json!(text));
         } else if !custom.is_empty() {
-            content.insert(qid.to_string(), json!(custom));
+            if !other_field_id.is_empty() {
+                content.insert(other_field_id.to_string(), json!(custom));
+                if let Some(val) = ans.get("value").filter(|v| !v.is_null()) {
+                    content.insert(qid.to_string(), val.clone());
+                }
+            } else {
+                content.insert(qid.to_string(), json!(custom));
+            }
         } else if let Some(val) = ans.get("value").filter(|v| !v.is_null()) {
             content.insert(qid.to_string(), val.clone());
         } else if let Some(first) = ans
@@ -3177,6 +3252,28 @@ impl EpochRuntime {
         Ok(clean)
     }
 
+    pub async fn update_session_cwd(&self, session_id: &str, new_cwd: &str) -> bool {
+        let clean = new_cwd.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let (provider, _, native_id) = parse_session_key(session_id);
+        if provider == "openai" || provider == "codex" {
+            let sub = if provider == "openai" { "openai-sessions" } else { "codex-sessions" };
+            let path = self.data_dir.join(sub).join(format!("{native_id}.json"));
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
+                    doc["cwd"] = json!(clean);
+                    doc["updatedAt"] = json!(now_ms());
+                    if fs::write(&path, serde_json::to_string_pretty(&doc).unwrap_or_default()).is_ok() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub async fn delete_session(&self, session_id: &str) {
         let (provider, _, native_id) = parse_session_key(session_id);
         if provider == "agy" {
@@ -4175,6 +4272,223 @@ impl EpochRuntime {
         };
         flush_oai(&mut doc, &live_messages, &live_turns, &history);
 
+        // WorkBuddy now runs directly over official `@tencent-ai/codebuddy-code --acp`
+        // (zero dependency on DeepSeek Harness / `dsh-connect-workbuddy`).
+        if api_format == "workbuddy" {
+            let tag = new_uuid_like();
+            self.mcp_tag_to_session.lock().await.insert(tag.clone(), session_id.to_string());
+            let mut mcp_servers: Vec<Value> = self
+                .build_mcp_servers_payload(&tag, orch_enabled)
+                .await
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if !mcp_server_ids.is_empty() {
+                let servers_map = store.get("mcpServers").and_then(|v| v.as_object());
+                for id in &mcp_server_ids {
+                    let Some(srv) = servers_map.and_then(|m| m.get(id)) else { continue };
+                    if srv.get("enabled").and_then(|v| v.as_bool()) == Some(false) { continue; }
+                    let sname = srv.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                    let transport = srv.get("transport").and_then(|v| v.as_str()).unwrap_or("stdio");
+                    if transport == "stdio" {
+                        let cmd = srv.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                        if cmd.is_empty() { continue; }
+                        let args = srv.get("args").cloned().unwrap_or_else(|| json!([]));
+                        let mut env_arr: Vec<Value> = Vec::new();
+                        if let Some(env_obj) = srv.get("env").and_then(|v| v.as_object()) {
+                            for (ek, ev) in env_obj {
+                                if let Some(vs) = ev.as_str() {
+                                    env_arr.push(json!({ "name": ek, "value": vs }));
+                                }
+                            }
+                        }
+                        if let Some(secret_map) = srv.get("envSecretKeys").and_then(|v| v.as_object()) {
+                            for (ek, sk) in secret_map {
+                                if let Some(sk_str) = sk.as_str() {
+                                    let val = self.secrets.get(sk_str);
+                                    if !val.is_empty() {
+                                        env_arr.push(json!({ "name": ek, "value": val }));
+                                    }
+                                }
+                            }
+                        }
+                        mcp_servers.push(json!({
+                            "name": sname,
+                            "command": cmd,
+                            "args": args,
+                            "env": env_arr
+                        }));
+                    } else if let Some(url) = srv.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        mcp_servers.push(json!({
+                            "type": if transport == "sse" { "sse" } else { "http" },
+                            "name": sname,
+                            "url": url,
+                            "headers": []
+                        }));
+                    }
+                }
+            }
+
+            let readonly_mode = is_specialist && doc.get("capability").and_then(|v| v.as_str()).unwrap_or("readonly") != "write";
+            let prev_cb_sid = doc
+                .get("codebuddySessionId")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let turn_started_iso = now_iso();
+            let mut wb_err: Option<String> = None;
+            let mut on_ev = |ev: CodeBuddyEvent| match ev {
+                CodeBuddyEvent::Text(t) => {
+                    if !t.is_empty() {
+                        acc_text.push_str(&t);
+                        self.events.emit(json!({
+                            "type": "chat.delta",
+                            "sessionId": session_id,
+                            "turnId": turn_id,
+                            "itemId": item_id,
+                            "role": "assistant",
+                            "channel": "text",
+                            "text": t
+                        }));
+                    }
+                }
+                CodeBuddyEvent::Thinking(t) => {
+                    if !t.is_empty() {
+                        acc_thinking.push_str(&t);
+                        self.events.emit(json!({
+                            "type": "chat.delta",
+                            "sessionId": session_id,
+                            "turnId": turn_id,
+                            "itemId": item_id,
+                            "role": "assistant",
+                            "channel": "thinking",
+                            "reasoningKind": "thinking",
+                            "text": t
+                        }));
+                    }
+                }
+                CodeBuddyEvent::ToolCall(tc) => {
+                    let cid = tc.get("toolCallId").or_else(|| tc.get("id")).and_then(|v| v.as_str()).unwrap_or("cb-tc").to_string();
+                    let title = tc.get("title").or_else(|| tc.get("name")).and_then(|v| v.as_str()).unwrap_or("tool").to_string();
+                    let status = tc.get("status").and_then(|v| v.as_str()).unwrap_or("in_progress").to_string();
+                    let normalized = json!({
+                        "toolCallId": cid,
+                        "name": title,
+                        "title": title,
+                        "kind": tc.get("kind").and_then(|v| v.as_str()).unwrap_or("tool"),
+                        "status": status
+                    });
+                    if let Some(pos) = all_tool_calls.iter().position(|x| x.get("toolCallId").and_then(|v| v.as_str()) == Some(cid.as_str())) {
+                        all_tool_calls[pos] = normalized.clone();
+                    } else {
+                        all_tool_calls.push(normalized.clone());
+                    }
+                    self.events.emit(json!({
+                        "type": "chat.tool_call",
+                        "sessionId": session_id,
+                        "turnId": turn_id,
+                        "itemId": item_id,
+                        "toolCall": normalized
+                    }));
+                }
+                CodeBuddyEvent::Usage(_) => {}
+            };
+
+            let res = run_workbuddy_acp_prompt(
+                &base_url,
+                &api_key,
+                Some(&self.data_dir),
+                &model,
+                &reasoning_effort,
+                &system_text,
+                &combined_prompt,
+                &cwd,
+                readonly_mode,
+                mcp_servers,
+                prev_cb_sid.as_deref(),
+                &mut on_ev,
+            )
+            .await;
+            drop(on_ev);
+            self.mcp_tag_to_session.lock().await.remove(&tag);
+
+            match res {
+                Ok((new_cb_sid, u)) => {
+                    if !new_cb_sid.is_empty() {
+                        doc["codebuddySessionId"] = json!(new_cb_sid);
+                    }
+                    total_usage = u;
+                }
+                Err(e) => {
+                    wb_err = Some(e);
+                }
+            }
+
+            let ended_iso = now_iso();
+            if !acc_thinking.is_empty() {
+                all_activities.push(json!({
+                    "kind": "thought",
+                    "text": acc_thinking,
+                    "startedAt": turn_started_iso,
+                    "endedAt": ended_iso
+                }));
+            }
+            if !all_tool_calls.is_empty() {
+                all_activities.push(json!({
+                    "kind": "tools",
+                    "toolCalls": all_tool_calls,
+                    "startedAt": turn_started_iso,
+                    "endedAt": ended_iso
+                }));
+            }
+            if !acc_text.trim().is_empty() {
+                all_activities.push(json!({
+                    "kind": "text",
+                    "text": acc_text,
+                    "startedAt": turn_started_iso,
+                    "endedAt": ended_iso
+                }));
+            }
+
+            if let Some(err_msg) = wb_err {
+                if let Some(m) = live_messages.get_mut(asst_msg_idx) {
+                    m["turnStatus"] = json!("failed");
+                    m["text"] = json!(acc_text);
+                    m["thinking"] = if acc_thinking.is_empty() { Value::Null } else { json!(acc_thinking) };
+                    m["toolCalls"] = json!(all_tool_calls);
+                    m["activities"] = json!(all_activities);
+                }
+                if let Some(t) = live_turns.get_mut(turn_idx) {
+                    t["status"] = json!("failed");
+                }
+                flush_oai(&mut doc, &live_messages, &live_turns, &history);
+                return Err(err_msg);
+            }
+
+            history.push(json!({ "role": "assistant", "content": acc_text }));
+            if let Some(m) = live_messages.get_mut(user_msg_idx) {
+                m["turnStatus"] = json!("completed");
+                m["canFork"] = json!(true);
+            }
+            if let Some(m) = live_messages.get_mut(asst_msg_idx) {
+                m["turnStatus"] = json!("completed");
+                m["text"] = json!(acc_text);
+                m["thinking"] = if acc_thinking.is_empty() { Value::Null } else { json!(acc_thinking) };
+                m["toolCalls"] = json!(all_tool_calls);
+                m["activities"] = json!(all_activities);
+                m["usage"] = total_usage.clone().unwrap_or(Value::Null);
+                m["canFork"] = json!(true);
+            }
+            if let Some(t) = live_turns.get_mut(turn_idx) {
+                t["status"] = json!("completed");
+                t["completedAt"] = json!(ended_iso);
+                if let Some(u) = &total_usage {
+                    t["usage"] = u.clone();
+                }
+            }
+            flush_oai(&mut doc, &live_messages, &live_turns, &history);
+            return Ok((acc_text, total_usage));
+        }
+
         const MAX_ROUNDS: usize = 24;
         let mut final_round_text = String::new();
         let mut incomplete_max_rounds = false;
@@ -4296,58 +4610,7 @@ impl EpochRuntime {
                 SseDelta::Done => {}
             };
 
-            if api_format == "workbuddy" {
-                let mut msgs_with_sys = vec![json!({ "role": "system", "content": system_text })];
-                msgs_with_sys.extend(history.clone());
-                let mut wb_body = json!({
-                    "model": model,
-                    "stream": true,
-                    "stream_options": { "include_usage": true },
-                    "messages": msgs_with_sys
-                });
-                if !reasoning_effort.is_empty() {
-                    wb_body["reasoning_effort"] = json!(reasoning_effort);
-                }
-                if !active_tools.is_empty() {
-                    wb_body["tools"] = json!(active_tools);
-                }
-                let mut wb_failed_err: Option<String> = None;
-                let mut proc = spawn_workbuddy_chat_stream(&base_url, &wb_body).await?;
-                while let Ok(Some(raw_line)) = proc.lines.next_line().await {
-                    let line = raw_line.trim();
-                    let Some(data) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    for ev in parse_sse_data_line("openai", data) {
-                        handle_ev(ev);
-                    }
-                }
-                if let Ok(out) = proc.child.wait_with_output().await {
-                    if !out.status.success() {
-                        let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        wb_failed_err = Some(if err_msg.is_empty() {
-                            "WorkBuddy 请求失败".into()
-                        } else {
-                            err_msg
-                        });
-                    }
-                }
-                if let Some(err_msg) = wb_failed_err {
-                    drop(handle_ev);
-                    if let Some(m) = live_messages.get_mut(asst_msg_idx) {
-                        m["turnStatus"] = json!("failed");
-                        m["text"] = json!(acc_text);
-                        m["thinking"] = if acc_thinking.is_empty() { Value::Null } else { json!(acc_thinking) };
-                        m["toolCalls"] = json!(all_tool_calls);
-                        m["activities"] = json!(all_activities);
-                    }
-                    if let Some(t) = live_turns.get_mut(turn_idx) {
-                        t["status"] = json!("failed");
-                    }
-                    flush_oai(&mut doc, &live_messages, &live_turns, &history);
-                    return Err(err_msg);
-                }
-            } else if api_format == "openai-responses" {
+            if api_format == "openai-responses" {
                 let headers = build_provider_headers(&api_key, api_format, &custom_headers);
                 let url = format!("{base_url}/responses");
                 let resp_input = to_responses_input(&history);
@@ -5800,5 +6063,53 @@ mod tests {
         );
         assert_eq!(content["q1"], "all");
         assert_eq!(content["q2"], json!(["status", "store", "时间"]));
+    }
+
+    #[test]
+    fn folds_acp_optional_other_companion_fields_into_parent_question() {
+        let params = json!({
+            "message": "The agent has 2 questions.",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "你说的「没反应」是哪种操作？",
+                        "enum": ["hotkey", "close_btn"]
+                    },
+                    "q1_other": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Optional free-form answer to: 你说的「没反应」是哪种操作？"
+                    },
+                    "q2": {
+                        "type": "string",
+                        "title": "你目前设置的是什么键？",
+                        "enum": ["alt_q", "custom"]
+                    },
+                    "q2_other": {
+                        "type": "string",
+                        "title": "Other",
+                        "description": "Optional free-form answer to: 你目前设置的是什么键？"
+                    }
+                }
+            }
+        });
+        let qs = elicitation_schema_to_questions(&params);
+        let arr = qs.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "companion Other fields must not inflate question count");
+        assert_eq!(arr[0]["otherFieldId"], "q1_other");
+        assert_eq!(arr[1]["otherFieldId"], "q2_other");
+
+        let mapped = map_answers_to_elicitation_content(
+            &qs,
+            Some(&json!({
+                "q1": { "value": "hotkey", "custom": "", "customActive": false },
+                "q2": { "value": null, "custom": "Ctrl+Shift+Q", "customActive": true }
+            })),
+        );
+        assert_eq!(mapped["q1"], "hotkey");
+        assert!(mapped.get("q1_other").is_none());
+        assert_eq!(mapped["q2_other"], "Ctrl+Shift+Q");
     }
 }

@@ -65,9 +65,14 @@ try {
 
   // 1. Switch to Dual-View Board and verify both status & category views + add category
   console.log('[ui] clicking dual-view board tab...');
-  await page.getByRole('button', { name: '会话看板' }).click();
+  await page.getByRole('button', { name: '会话看板', exact: true }).click();
   await page.locator('[data-dual-board]').waitFor({ timeout: 6000 });
   await page.locator('[data-board-view="status"]').waitFor({ timeout: 6000 });
+  await page.locator('[data-board-ws-tab="all"]').waitFor({ timeout: 4000 });
+  await page.locator('[data-board-save-view]').click();
+  await page.getByLabel('保存视图名称').fill('日常盯盘');
+  await page.getByRole('button', { name: '存', exact: true }).click();
+  await page.locator('[data-board-saved-view]', { hasText: '日常盯盘' }).waitFor({ timeout: 4000 });
   await page.waitForTimeout(180);
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-board.png', import.meta.url)) });
 
@@ -367,13 +372,18 @@ try {
   await page.locator('[data-orch-tab="agents"]').click();
   await page.locator('[data-orch-import-agents]').click();
   await page.locator('[data-agent-card]').nth(3).waitFor({ timeout: 5000 });
-  // Configure DeepSeek provider
-  await page.locator('[data-orch-tab="providers"]').click();
-  await page.locator('[data-orch-providers]').waitFor({ timeout: 4000 });
+  // Configure DeepSeek provider in Settings → 模型与供应商
+  await page.locator('[data-open-settings]').click();
+  await page.locator('[data-settings-modal]').waitFor({ timeout: 4000 });
+  await page.locator('[data-settings-tab="models"]').click();
+  await page.locator('[data-settings-models]').waitFor({ timeout: 4000 });
   await page.locator('[data-prov-tpl="deepseek-official"]').click();
   await page.locator('[data-provider-key]').fill('sk-ui-demo-key-4321');
   await page.locator('[data-provider-save]').click();
   await page.locator('[data-orch-notice]').waitFor({ timeout: 4000 });
+  await page.keyboard.press('Escape');
+  await page.locator('[data-nav-orchestrator]').click();
+  await page.locator('[data-orchestrator-view]').waitFor({ timeout: 5000 });
   // Import & test external Stdio MCP
   await page.locator('[data-orch-tab="mcp"]').click();
   await page.locator('[data-orch-mcp]').waitFor({ timeout: 4000 });
@@ -437,21 +447,23 @@ try {
   await page.locator('[data-newchat-reasoning]').selectOption('high');
   await page.getByRole('button', { name: '取消', exact: true }).click();
 
-  // Verify chat header quick category pill updates sessionPrefs and reflects on Dual-View Board
+  // Verify chat header quick category pill updates sessionPrefs and context-jumps to pre-filtered Board
   await page.locator(`[data-sidebar-session="${origSessionId}"]`).first().click();
   await page.locator(`[data-chat-session="${origSessionId}"]`).waitFor({ timeout: 6000 });
   await page.locator('[data-chat-cat-btn]').waitFor({ timeout: 5000 });
   await page.locator('[data-chat-cat-btn]').click();
   await page.locator('[data-chat-cat-pop] button', { hasText: '需求开发' }).click();
   await page.locator('[data-chat-cat-btn]', { hasText: '需求开发' }).waitFor({ timeout: 4000 });
-  await page.getByRole('button', { name: '会话看板' }).click();
-  await page.locator('[data-board-mode-btn="category"]').click();
+  await page.locator('[data-chat-cat-btn]').click();
+  await page.locator('[data-chat-cat-open-board]').click();
+  await page.locator('[data-board-view="category"]').waitFor({ timeout: 6000 });
+  await page.locator('[data-board-cat-pill="feature"].active').waitFor({ timeout: 4000 });
   await page.locator('[data-board-category="feature"] [data-board-card]').first().waitFor({ timeout: 6000 });
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-board-newchat.png', import.meta.url)) });
   await page.locator('[data-board-mode-btn="status"]').click();
   await page.locator('[data-board-view="status"] [data-board-card]').first().waitFor({ timeout: 6000 });
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-board.png', import.meta.url)) });
-  console.log('[ui] chat header category pill + board category sync verified');
+  console.log('[ui] chat header category pill + context-aware board jump + saved view verified');
 
   // Trigger a live Codex specialist delegation from origSessionId and verify DelegationRunCard in ChatPane
   const codexAgent = Object.values(storage.read().agents).find(a => a.engine === 'codex' && a.capability === 'write');

@@ -7,13 +7,6 @@ import { makeSessionKey, parseSessionKey } from '../shared/session-id.mjs';
 import { normalizeUsage, addUsage, inferContextWindowSize } from '../shared/token-usage.mjs';
 import { listWorkspaceFiles, readWorkspaceFileContext, searchWorkspaceText } from '../core/workspace-tools.mjs';
 import { resolveProjectActiveRules } from '../core/rules-sync.mjs';
-import {
-  testWorkBuddyProvider,
-  probeWorkBuddyModel,
-  chatStreamWorkBuddy,
-  getWorkBuddyCredits,
-  getWorkBuddyModelContextWindow,
-} from './workbuddy-bridge.mjs';
 
 export function providerSecretKey(providerId) {
   return `provider:${providerId}:apiKey`;
@@ -321,7 +314,7 @@ const ASK_QUESTION_TOOL = {
 export async function testOpenAiProvider({ baseUrl, apiKey = '', model = '', apiFormat = 'openai', customHeaders = null }) {
   const fmt = normalizeApiFormat(apiFormat);
   if (fmt === 'workbuddy') {
-    return testWorkBuddyProvider({ baseUrl: baseUrl || 'workbuddy://cn', model });
+    throw new Error('WorkBuddy 已迁移至纯 Rust 官方 CodeBuddy ACP 驱动，请通过桌面端（dev-epoch-workbench-tauri.exe）使用');
   }
   const cleanUrl = resolveApiBaseUrl(baseUrl, fmt);
   if (!cleanUrl) throw new Error('请填写 Base URL');
@@ -389,7 +382,7 @@ export async function testOpenAiProvider({ baseUrl, apiKey = '', model = '', api
 export async function probeOpenAiModel({ baseUrl, apiKey = '', model = '', reasoningEffort = '', providerName = '', apiFormat = 'openai', customHeaders = null }) {
   const fmt = normalizeApiFormat(apiFormat);
   if (fmt === 'workbuddy') {
-    return probeWorkBuddyModel({ baseUrl: baseUrl || 'workbuddy://cn', model, reasoningEffort, providerName });
+    throw new Error('WorkBuddy 已迁移至纯 Rust 官方 CodeBuddy ACP 驱动，请通过桌面端使用');
   }
   const cleanUrl = resolveApiBaseUrl(baseUrl, fmt);
   if (!cleanUrl) throw new Error('供应商未配置 Base URL');
@@ -574,7 +567,7 @@ export class OpenAiCompatRuntime extends EventEmitter {
   }
 
   _inferStoredContextWindow(rec) {
-    const size = getWorkBuddyModelContextWindow(rec?.model || '') || inferContextWindowSize('openai', rec?.model || '');
+    const size = inferContextWindowSize('openai', rec?.model || '');
     const lastAsst = [...(rec?.messages || [])].reverse().find(m => m.role === 'assistant' && m.usage);
     const u = normalizeUsage(lastAsst?.usage);
     if (!u) return { used: 0, size };
@@ -587,29 +580,12 @@ export class OpenAiCompatRuntime extends EventEmitter {
     const { prov, apiKey } = this._resolveProvider(providerId);
     const fmt = normalizeApiFormat(prov.apiFormat);
     if (fmt === 'workbuddy') {
-      const credits = await getWorkBuddyCredits(prov.baseUrl || 'workbuddy://cn');
-      if (!credits) {
-        return {
-          ok: false,
-          engine: 'openai',
-          providerId: prov.id,
-          providerName: prov.name,
-          message: '未能读取 WorkBuddy 剩余积分，请确认本机 WorkBuddy 已登录',
-        };
-      }
       return {
-        ok: true,
+        ok: false,
         engine: 'openai',
         providerId: prov.id,
-        providerName: `${prov.name}${credits.nickname ? ` (${credits.nickname})` : ''}`,
-        fetchedAt: Date.now(),
-        isAvailable: credits.total > 0,
-        balances: [{
-          currency: '积分',
-          totalBalance: credits.total.toFixed(2),
-          grantedBalance: '0',
-          toppedUpBalance: credits.total.toFixed(2),
-        }],
+        providerName: prov.name,
+        message: '已切换为官方 CodeBuddy ACP 直连，请在 WorkBuddy 客户端或官网控制台查看积分',
       };
     }
     const baseUrl = normalizeBaseUrl(prov.baseUrl);
@@ -1099,23 +1075,7 @@ export class OpenAiCompatRuntime extends EventEmitter {
 
       const invokeStep = async stepTools => {
         if (apiFormat === 'workbuddy') {
-          const wbBody = {
-            model: rec.model,
-            messages: [
-              { role: 'system', content: systemText },
-              ...rec.llmHistory,
-            ],
-            stream: true,
-            stream_options: { include_usage: true },
-          };
-          if (rec.reasoningEffort) wbBody.reasoning_effort = rec.reasoningEffort;
-          if (stepTools.length) wbBody.tools = stepTools;
-          const resp = await chatStreamWorkBuddy({
-            baseUrl: prov.baseUrl || 'workbuddy://cn',
-            body: wbBody,
-            signal: controller.signal,
-          });
-          return this._consumeSseStream(resp, rec, turnId, assistantMessage);
+          throw new Error('WorkBuddy 已迁移至纯 Rust 官方 CodeBuddy ACP 驱动（零 DSH 插件依赖），请使用桌面端发起对话');
         }
         if (apiFormat === 'anthropic') {
           const makeAnthropicBody = enableThinking => {
@@ -1208,7 +1168,7 @@ export class OpenAiCompatRuntime extends EventEmitter {
           turnUsage = addUsage(turnUsage, { ...stepResult.usage, calls: 1 });
           rec.contextWindow = {
             used: stepResult.usage.totalTokens,
-            size: getWorkBuddyModelContextWindow(rec.model) || inferContextWindowSize('openai', rec.model),
+            size: inferContextWindowSize('openai', rec.model),
           };
           this.emit('event', { type: 'chat.meta', sessionId: rec.id, contextWindow: rec.contextWindow });
         }
@@ -1310,7 +1270,7 @@ export class OpenAiCompatRuntime extends EventEmitter {
           turnUsage = addUsage(turnUsage, { ...finalStep.usage, calls: 1 });
           rec.contextWindow = {
             used: finalStep.usage.totalTokens,
-            size: getWorkBuddyModelContextWindow(rec.model) || inferContextWindowSize('openai', rec.model),
+            size: inferContextWindowSize('openai', rec.model),
           };
           this.emit('event', { type: 'chat.meta', sessionId: rec.id, contextWindow: rec.contextWindow });
         }
