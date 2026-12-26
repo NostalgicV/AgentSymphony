@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "main": "electron/main.mjs",
-  "description": "Dev Epoch · Antigravity Studio — 多引擎 AI 编排与本地开发迭代桌面工作台（Antigravity ACP / Codex CLI / OpenAI & Anthropic 中转站 / WorkBuddy）",
+  "description": "AgentSymphony — Conduct Models. Ship in Harmony. Local-First Pure-Rust Multi-Model AI Coding & Orchestration Workbench",
   "license": "MIT",
   "engines": {
     "node": ">=22.5"
@@ -23,6 +23,7 @@
     "server:rust": "node scripts/cargo-run.mjs run --release --bin epoch-server",
     "icon": "node scripts/make-icon.mjs",
     "install:shortcuts": "node scripts/install-shortcuts.mjs",
+    "package:portable": "node scripts/package-portable.mjs",
     "test": "node --test test/*.test.mjs",
     "test:acp": "node --test test/acp-runtime.test.mjs",
     "test:orch": "node --test test/orchestrator.test.mjs",

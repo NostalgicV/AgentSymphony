@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/NostalgicV/AgentSymphony/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/NostalgicV/AgentSymphony?style=flat-square&color=4f46e5" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-Tauri%20v2%20%2B%20Axum-4f46e5?style=flat-square" />
   <img alt="React" src="https://img.shields.io/badge/UI-React%2019%20%2B%20Precision%20Minimalist-0ea5e9?style=flat-square" />
   <img alt="Storage" src="https://img.shields.io/badge/Storage-SQLite%20WAL-10b981?style=flat-square" />
@@ -99,7 +100,16 @@ AgentSymphony Desktop (Pure Rust · Tauri v2)
 
 ---
 
-## Quick Start
+## Download & Install (Windows x64)
+
+No Node.js or Rust toolchain required for end users — grab a prebuilt package from **[GitHub Releases](https://github.com/NostalgicV/AgentSymphony/releases)**:
+
+- **Windows Installer (`*-setup.exe` / `*.msi`)**: One-click installation wizard with Desktop & Start Menu shortcuts and clean uninstaller.
+- **Portable Archive (`*_windows_x64_portable.zip`)**: Unzip anywhere and double-click `AgentSymphony.exe` directly.
+
+---
+
+## Quick Start (Build from Source)
 
 ### Prerequisites
 - **Node.js** `>= 22.5` (for frontend bundling and JS unit tests)

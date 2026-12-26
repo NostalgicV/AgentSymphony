@@ -20,6 +20,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+const EMBEDDED_WORKBENCH_HTML: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/embedded_workbench.html"));
+
 const DESKTOP_BRIDGE_SCRIPT: &str = r#"
 (function () {
   if (window.workbenchDesktop) return;
@@ -234,13 +237,10 @@ fn main() {
 
     let dist_dir = resolve_dist_dir();
     let html_path = dist_dir.join("workbench.html");
-    let html = fs::read_to_string(&html_path).unwrap_or_else(|e| {
-        eprintln!(
-            "未找到 {} ({e})，请先在项目目录执行 npm run build。",
-            html_path.display()
-        );
-        std::process::exit(1);
-    });
+    let html = fs::read_to_string(&html_path)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| EMBEDDED_WORKBENCH_HTML.to_string());
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let gateway = rt
@@ -252,7 +252,7 @@ fn main() {
             demo_mode,
         }))
         .unwrap_or_else(|e| {
-            eprintln!("启动 Dev Epoch Pure-Rust 引擎失败: {e}");
+            eprintln!("启动 AgentSymphony Pure-Rust 引擎失败: {e}");
             std::process::exit(1);
         });
 

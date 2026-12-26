@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/NostalgicV/AgentSymphony/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/NostalgicV/AgentSymphony?style=flat-square&color=4f46e5" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-Tauri%20v2%20%2B%20Axum-4f46e5?style=flat-square" />
   <img alt="React" src="https://img.shields.io/badge/UI-React%2019%20%2B%20Precision%20Minimalist-0ea5e9?style=flat-square" />
   <img alt="Storage" src="https://img.shields.io/badge/Storage-SQLite%20WAL-10b981?style=flat-square" />
@@ -99,7 +100,16 @@ AgentSymphony Desktop (Pure Rust · Tauri v2)
 
 ---
 
-## 快速开始
+## 下载安装（Windows x64）
+
+普通用户无需安装 Node.js 或 Rust 环境，直接前往 **[GitHub Releases](https://github.com/NostalgicV/AgentSymphony/releases)** 下载开箱即用安装包：
+
+- **Windows 安装向导（`*-setup.exe` / `*.msi`）**：双击一键安装，自动创建桌面/开始菜单快捷方式并支持标准卸载。
+- **便携绿色免安装版（`*_windows_x64_portable.zip`）**：解压到任意目录，直接双击 `AgentSymphony.exe` 启动。
+
+---
+
+## 快速开始（从源码构建）
 
 ### 环境要求
 - **Node.js** `>= 22.5`（用于打包前端与运行 JS 单测）
