@@ -873,6 +873,11 @@ pub async fn handle_get_conversation(
                     models.insert("currentModelId".into(), json!(model_val));
                 }
             }
+            if let Some(mode_val) = cfg.get("mode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if let Some(modes) = conv.get_mut("modes").and_then(|v| v.as_object_mut()) {
+                    modes.insert("currentModeId".into(), json!(mode_val));
+                }
+            }
         }
     }
 
@@ -1062,6 +1067,17 @@ pub fn resolve_default_permission_mode(input: &Value, store: &Value) -> String {
         .to_string()
 }
 
+pub fn normalize_composer_max_lines(raw: &Value) -> Option<u64> {
+    let n = raw
+        .as_i64()
+        .or_else(|| raw.as_f64().map(|f| f.round() as i64))
+        .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<i64>().ok()))?;
+    if n <= 0 {
+        return None;
+    }
+    Some(n.clamp(2, 20) as u64)
+}
+
 pub async fn handle_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1084,6 +1100,19 @@ pub async fn handle_settings(
                 store["settings"]["defaultPermissionMode"] = json!(clean);
             }
         }
+        if let Some(raw_lines) = body.get("composerMaxLines") {
+            if let Some(lines) = normalize_composer_max_lines(raw_lines) {
+                store["settings"]["composerMaxLines"] = json!(lines);
+            } else if raw_lines.is_null() {
+                if let Some(obj) = store["settings"].as_object_mut() {
+                    obj.remove("composerMaxLines");
+                }
+            }
+        }
+        if let Some(wb_mode) = body.get("workbenchMcpMode").and_then(|v| v.as_str()) {
+            let clean = epoch_orch::assembly::normalize_workbench_mcp_mode(Some(wb_mode), "auto");
+            store["settings"]["workbenchMcpMode"] = json!(clean);
+        }
         Ok(store["settings"].clone())
     }) {
         Ok(settings) => {
@@ -1096,6 +1125,49 @@ pub async fn handle_settings(
     }
 }
 
+pub async fn handle_workspace_repos_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = check_api_auth(&headers, &state.token) {
+        return resp;
+    }
+    let cwd = params.get("cwd").cloned().unwrap_or_default();
+    match epoch_core::ledger::handle_workspace_repos_get(&state.store, &cwd) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_req(e.to_string()),
+    }
+}
+
+pub async fn handle_workspace_repos_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_api_auth(&headers, &state.token) {
+        return resp;
+    }
+    let mut session_ws_map = HashMap::new();
+    if body.get("action").and_then(|v| v.as_str()) == Some("remove") {
+        let (sessions, _, _) = state.runtime.list_all_sessions(false).await;
+        for s in sessions {
+            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = s.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            if !sid.is_empty() && !cwd.is_empty() {
+                session_ws_map.insert(
+                    sid.to_string(),
+                    epoch_core::ledger::workspace_category_key(cwd),
+                );
+            }
+        }
+    }
+    match epoch_core::ledger::handle_workspace_repos_post(&state.store, &body, &session_ws_map) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_req(e.to_string()),
+    }
+}
+
 pub async fn handle_categories(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1104,7 +1176,21 @@ pub async fn handle_categories(
     if let Err(resp) = check_api_auth(&headers, &state.token) {
         return resp;
     }
-    match epoch_core::ledger::handle_categories(&state.store, &body) {
+    let mut session_ws_map = HashMap::new();
+    if body.get("action").and_then(|v| v.as_str()) == Some("remove") {
+        let (sessions, _, _) = state.runtime.list_all_sessions(false).await;
+        for s in sessions {
+            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = s.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            if !sid.is_empty() && !cwd.is_empty() {
+                session_ws_map.insert(
+                    sid.to_string(),
+                    epoch_core::ledger::workspace_category_key(cwd),
+                );
+            }
+        }
+    }
+    match epoch_core::ledger::handle_categories_with_sessions(&state.store, &body, &session_ws_map) {
         Ok(v) => Json(v).into_response(),
         Err(e) => bad_req(e.to_string()),
     }
@@ -1792,8 +1878,19 @@ pub async fn handle_session_create(
         if prov == "agy" && !eff_mode.is_empty() {
             store["sessionPrefs"][&child_id]["config"]["mode"] = json!(eff_mode);
         }
-        if let Some(cat) = input.get("category").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "uncategorized") {
-            store["sessionPrefs"][&child_id]["category"] = json!(cat);
+        if let Some(cats_v) = input.get("categories") {
+            let cats = epoch_core::ledger::clean_category_ids(cats_v);
+            if !cats.is_empty() {
+                store["sessionPrefs"][&child_id]["categories"] = json!(cats);
+            }
+        } else if let Some(cat) = input.get("category").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && *s != "uncategorized") {
+            store["sessionPrefs"][&child_id]["categories"] = json!([cat]);
+        }
+        if let Some(repos_v) = input.get("repos") {
+            let repos = epoch_core::ledger::clean_repos(repos_v);
+            if !repos.is_empty() {
+                store["sessionPrefs"][&child_id]["repos"] = json!(repos);
+            }
         }
         Ok(())
     });
@@ -1893,6 +1990,55 @@ pub async fn handle_session_fork(
 
     let (parent_prov, _, _) = parse_session_key(&parent_id);
     let parent_eff_asm = resolve_effective_assembly(&store_snap, &parent_id);
+    let parent_cfg = store_snap
+        .get("sessionPrefs")
+        .and_then(|p| p.get(&parent_id))
+        .and_then(|x| x.get("config"))
+        .and_then(|v| v.as_object());
+    let inherited_provider_id = parent_conv_opt
+        .as_ref()
+        .and_then(|c| c.get("providerId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let inherited_model = parent_cfg
+        .and_then(|c| c.get("model"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            parent_conv_opt
+                .as_ref()
+                .and_then(|c| c.get("model"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            parent_conv_opt
+                .as_ref()
+                .and_then(|c| c.get("models"))
+                .and_then(|m| m.get("currentModelId"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let inherited_reasoning = parent_cfg
+        .and_then(|c| c.get("reasoning_effort"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            parent_conv_opt
+                .as_ref()
+                .and_then(|c| c.get("reasoningEffort"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
     let (child_id, fork_mode) = if parent_prov == "agy" && !state.runtime.demo_mode {
         match state
             .runtime
@@ -1932,9 +2078,12 @@ pub async fn handle_session_fork(
             .runtime
             .create_session(&json!({
                 "engine": parent_prov,
+                "providerId": inherited_provider_id,
+                "model": inherited_model,
+                "reasoningEffort": inherited_reasoning,
                 "cwd": project,
                 "title": name,
-                "prompt": goal,
+                "prompt": "",
                 "orchestratorEnabled": orch_enabled
             }))
             .await
@@ -1944,20 +2093,36 @@ pub async fn handle_session_fork(
         }
     };
 
-    if fork_mode == "native" {
-        if let Some(ref pconv) = parent_conv_opt {
-            let (snap_turns, snap_msgs) = slice_conv_for_fork(pconv, turn_id.as_deref());
-            save_fork_snapshot(
-                state.store.directory(),
-                &child_id,
-                &parent_id,
+    let soft_fork_resource = if let Some(ref pconv) = parent_conv_opt {
+        let (snap_turns, snap_msgs) = slice_conv_for_fork(pconv, turn_id.as_deref());
+        save_fork_snapshot(
+            state.store.directory(),
+            &child_id,
+            &parent_id,
+            &resolved_parent_title,
+            turn_id.as_deref(),
+            &snap_turns,
+            &snap_msgs,
+        );
+        if fork_mode == "soft" {
+            let ctx_md = build_soft_fork_context_markdown(
                 &resolved_parent_title,
-                turn_id.as_deref(),
-                &snap_turns,
                 &snap_msgs,
+                SOFT_FORK_CONTEXT_MAX_CHARS,
             );
+            (!ctx_md.is_empty()).then(|| {
+                json!({
+                    "name": "soft-fork-context.md",
+                    "mimeType": "text/markdown",
+                    "text": ctx_md
+                })
+            })
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
     let (prov, host, nid) = parse_session_key(&child_id);
     let fork_at = fork_now_iso();
@@ -2010,9 +2175,25 @@ pub async fn handle_session_fork(
         if !child_orch_id.is_empty() {
             binding["orchestratorId"] = json!(child_orch_id);
         }
+        if fork_mode == "soft" {
+            if !goal.is_empty() {
+                binding["forkContextInjected"] = json!(true);
+            } else if let Some(ref res) = soft_fork_resource {
+                binding["pendingForkResource"] = res.clone();
+                binding["forkContextInjected"] = json!(false);
+            }
+        }
         store["sessions"][&child_id] = binding;
         if !name.is_empty() {
             store["sessionPrefs"][&child_id]["title"] = json!(name);
+        }
+        if fork_mode == "soft" {
+            if !inherited_model.is_empty() {
+                store["sessionPrefs"][&child_id]["config"]["model"] = json!(inherited_model);
+            }
+            if !inherited_reasoning.is_empty() {
+                store["sessionPrefs"][&child_id]["config"]["reasoning_effort"] = json!(inherited_reasoning);
+            }
         }
         Ok(())
     });
@@ -2022,6 +2203,12 @@ pub async fn handle_session_fork(
             .runtime
             .send_prompt(&json!({ "sessionId": child_id, "prompt": goal }))
             .await;
+    } else if !goal.is_empty() && fork_mode == "soft" {
+        let mut send_body = json!({ "sessionId": child_id, "prompt": goal });
+        if let Some(ref res) = soft_fork_resource {
+            send_body["resources"] = json!([res.clone()]);
+        }
+        let _ = state.runtime.send_prompt(&send_body).await;
     }
 
     state.event_bus.emit(json!({ "type": "catalog.updated", "reason": "fork", "sessionId": child_id }));
@@ -2470,7 +2657,7 @@ pub fn move_session_project_in_store(
     store: &mut Value,
     session_id: &str,
     target_project: &str,
-    category: Option<&str>,
+    categories: Option<&[String]>,
 ) -> (String, Vec<String>, bool) {
     if !store.get("projects").map(|v| v.is_object()).unwrap_or(false) {
         store["projects"] = json!({});
@@ -2562,17 +2749,17 @@ pub fn move_session_project_in_store(
 
     store["sessions"][&outer_id] = rec;
 
-    if let Some(cat_raw) = category {
-        let cat = cat_raw.trim();
+    if let Some(cats_slice) = categories {
         if !store["sessionPrefs"].get(&outer_id).map(|v| v.is_object()).unwrap_or(false) {
             store["sessionPrefs"][&outer_id] = json!({});
         }
-        if cat.is_empty() || cat == "uncategorized" {
-            if let Some(obj) = store["sessionPrefs"][&outer_id].as_object_mut() {
-                obj.remove("category");
+        if let Some(obj) = store["sessionPrefs"][&outer_id].as_object_mut() {
+            obj.remove("category");
+            if cats_slice.is_empty() {
+                obj.remove("categories");
+            } else {
+                obj.insert("categories".into(), json!(cats_slice));
             }
-        } else {
-            store["sessionPrefs"][&outer_id]["category"] = json!(cat);
         }
     }
 
@@ -2602,14 +2789,25 @@ pub async fn handle_session_move_project(
         return bad_req("请选择目标项目路径");
     }
     let sync_cwd = input.get("syncCwd").and_then(|v| v.as_bool()).unwrap_or(true);
-    let category = input.get("category").and_then(|v| v.as_str()).map(String::from);
+    let categories: Option<Vec<String>> = if let Some(cats_v) = input.get("categories") {
+        Some(epoch_core::ledger::clean_category_ids(cats_v))
+    } else if let Some(cat_raw) = input.get("category").and_then(|v| v.as_str()) {
+        let cat = cat_raw.trim();
+        if cat.is_empty() || cat == "uncategorized" {
+            Some(Vec::new())
+        } else {
+            Some(vec![cat.to_string()])
+        }
+    } else {
+        None
+    };
 
     let (outer_id, slot_ids, has_agy) = match state.store.update_store(|store| {
         Ok(move_session_project_in_store(
             store,
             &session_id,
             &target_project,
-            category.as_deref(),
+            categories.as_deref(),
         ))
     }) {
         Ok(res) => res,
@@ -2791,6 +2989,37 @@ pub async fn handle_chat_send(
             .and_then(|b| b.get("pendingRelayResource"))
             .filter(|v| v.is_object())
             .cloned();
+        let mut pending_fork = snap
+            .get("sessions")
+            .and_then(|s| s.get(&outer_sid).or_else(|| s.get(&active_sid)))
+            .and_then(|b| b.get("pendingForkResource"))
+            .filter(|v| v.is_object())
+            .cloned();
+        let mut mark_fork_injected = pending_fork.is_some();
+        // Auto-backfill soft-fork context for branches created before pendingForkResource existed
+        if pending_fork.is_none() && pending_relay.is_none() && active_sid == outer_sid {
+            let outer_binding = snap.get("sessions").and_then(|s| s.get(&outer_sid));
+            let already_injected = outer_binding
+                .and_then(|b| b.get("forkContextInjected"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let fork_from = outer_binding.and_then(|b| b.get("forkFrom"));
+            let is_soft_fork = fork_from
+                .and_then(|f| f.get("mode"))
+                .and_then(|v| v.as_str())
+                == Some("soft");
+            if is_soft_fork && !already_injected {
+                if let Some(res) =
+                    load_or_build_soft_fork_resource(&state, &snap, &outer_sid, fork_from.unwrap())
+                        .await
+                {
+                    pending_fork = Some(res);
+                    mark_fork_injected = true;
+                } else {
+                    mark_fork_injected = true;
+                }
+            }
+        }
         let pending_rule = snap
             .get("sessions")
             .and_then(|s| s.get(&outer_sid).or_else(|| s.get(&active_sid)))
@@ -2803,7 +3032,12 @@ pub async fn handle_chat_send(
             .and_then(|b| b.get("pendingOrchestratorResource"))
             .filter(|v| v.is_object())
             .cloned();
-        if pending_relay.is_some() || pending_rule.is_some() || pending_orch.is_some() {
+        if pending_relay.is_some()
+            || pending_fork.is_some()
+            || mark_fork_injected
+            || pending_rule.is_some()
+            || pending_orch.is_some()
+        {
             let mut resources = body
                 .get("resources")
                 .and_then(|v| v.as_array())
@@ -2811,6 +3045,9 @@ pub async fn handle_chat_send(
                 .unwrap_or_default();
             if let Some(rel) = pending_relay {
                 resources.push(rel);
+            }
+            if let Some(fk) = pending_fork {
+                resources.push(fk);
             }
             if let Some(r) = pending_rule {
                 resources.push(r);
@@ -2827,8 +3064,12 @@ pub async fn handle_chat_send(
                         .and_then(|v| v.as_object_mut())
                     {
                         obj.remove("pendingRelayResource");
+                        obj.remove("pendingForkResource");
                         obj.remove("pendingRuleResource");
                         obj.remove("pendingOrchestratorResource");
+                        if mark_fork_injected && key == &outer_sid {
+                            obj.insert("forkContextInjected".to_string(), json!(true));
+                        }
                     }
                 }
                 Ok(())
@@ -4769,6 +5010,197 @@ fn save_fork_snapshot(
     }
 }
 
+const SOFT_FORK_CONTEXT_MAX_CHARS: usize = 32_000;
+
+fn extract_fork_cutoff_turn_id(fork_from: &Value) -> Option<&str> {
+    fork_from.get("point").and_then(|p| {
+        if matches!(
+            p.get("kind").and_then(|v| v.as_str()),
+            Some("turn") | Some("snapshot_turn")
+        ) {
+            p.get("turnId").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    })
+}
+
+fn clip_middle_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    let head_n = max_chars * 2 / 3;
+    let tail_n = max_chars.saturating_sub(head_n);
+    let head: String = s.chars().take(head_n).collect();
+    let tail: String = s.chars().skip(total.saturating_sub(tail_n)).collect();
+    format!("{head}\n…（内容过长，已省略 {} 字）…\n{tail}", total.saturating_sub(head_n + tail_n))
+}
+
+fn build_soft_fork_context_markdown(
+    parent_title: &str,
+    messages: &[Value],
+    max_chars: usize,
+) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    for m in messages {
+        let role = match m.get("role").and_then(|v| v.as_str()) {
+            Some("user") => "用户",
+            Some("assistant") => "助手",
+            _ => continue,
+        };
+        let text = m.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        entries.push(format!("### {role}\n{text}"));
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+    let label = if parent_title.trim().is_empty() {
+        "父对话"
+    } else {
+        parent_title.trim()
+    };
+    let header = format!(
+        "Content of dev-epoch://soft-fork-context.md:\n# 分支继承上下文（继承自「{label}」）\n\n当前对话是从「{label}」分叉出的分支。以下为分叉点之前的历史对话记录，请将其作为既有上下文继续回答用户的后续请求（不要重复复述以下历史）：\n\n"
+    );
+    let footer = "\n\n<!-- /dev-epoch-context -->";
+    let body_budget = max_chars.saturating_sub(header.chars().count() + footer.chars().count());
+
+    let full_len: usize = entries.iter().map(|e| e.chars().count() + 2).sum();
+    let body = if full_len <= body_budget {
+        entries.join("\n\n")
+    } else if entries.len() == 1 {
+        clip_middle_chars(&entries[0], body_budget)
+    } else {
+        let first_cap = (body_budget / 6).clamp(400, 2_000).min(body_budget / 2);
+        let first = clip_middle_chars(&entries[0], first_cap);
+        let marker_reserve = 64;
+        let mut remaining = body_budget.saturating_sub(first.chars().count() + marker_reserve);
+        let mut tail_rev: Vec<String> = Vec::new();
+        for entry in entries[1..].iter().rev() {
+            let cost = entry.chars().count() + 2;
+            if cost <= remaining {
+                tail_rev.push(entry.clone());
+                remaining -= cost;
+            } else if tail_rev.is_empty() && remaining > 120 {
+                tail_rev.push(clip_middle_chars(entry, remaining.saturating_sub(2)));
+                break;
+            } else {
+                break;
+            }
+        }
+        tail_rev.reverse();
+        let omitted = entries.len().saturating_sub(1 + tail_rev.len());
+        let mut parts = vec![first];
+        if omitted > 0 {
+            parts.push(format!("…（更早的 {omitted} 条历史消息已省略以控制上下文长度）…"));
+        }
+        parts.extend(tail_rev);
+        parts.join("\n\n")
+    };
+    format!("{header}{body}{footer}")
+}
+
+async fn load_or_build_soft_fork_resource(
+    state: &Arc<AppState>,
+    store: &Value,
+    child_id: &str,
+    fork_from: &Value,
+) -> Option<Value> {
+    let parent_id = fork_from
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let parent_binding = store.get("sessions").and_then(|s| s.get(&parent_id));
+    let parent_pref_title = store
+        .get("sessionPrefs")
+        .and_then(|p| p.get(&parent_id))
+        .and_then(|x| x.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let parent_title_hint = if !parent_pref_title.is_empty() {
+        parent_pref_title
+    } else {
+        parent_binding
+            .and_then(|b| b.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+
+    let (parent_title, messages) = if let Some(snap) = read_fork_snapshot(state.store.directory(), child_id) {
+        let pt = snap
+            .get("parentTitle")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if parent_title_hint.is_empty() { "父对话" } else { &parent_title_hint })
+            .to_string();
+        let msgs = snap
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        (pt, msgs)
+    } else {
+        let parent_cwd = parent_binding
+            .and_then(|b| b.get("project"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut pconv = state
+            .runtime
+            .get_conversation(&parent_id, &parent_cwd, &parent_title_hint)
+            .await
+            .ok()?;
+        let mut visited = HashSet::new();
+        visited.insert(child_id.to_string());
+        visited.insert(parent_id.clone());
+        hydrate_fork_history(state, store, &parent_id, &mut pconv, &mut visited, 1).await;
+        let cutoff = extract_fork_cutoff_turn_id(fork_from);
+        let (turns, msgs) = slice_conv_for_fork(&pconv, cutoff);
+        if msgs.is_empty() {
+            return None;
+        }
+        let pt = if !parent_title_hint.is_empty() {
+            parent_title_hint
+        } else {
+            pconv
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("父对话")
+                .to_string()
+        };
+        save_fork_snapshot(
+            state.store.directory(),
+            child_id,
+            &parent_id,
+            &pt,
+            cutoff,
+            &turns,
+            &msgs,
+        );
+        (pt, msgs)
+    };
+
+    let ctx_md = build_soft_fork_context_markdown(&parent_title, &messages, SOFT_FORK_CONTEXT_MAX_CHARS);
+    if ctx_md.is_empty() {
+        None
+    } else {
+        Some(json!({
+            "name": "soft-fork-context.md",
+            "mimeType": "text/markdown",
+            "text": ctx_md
+        }))
+    }
+}
+
 fn read_fork_snapshot(data_dir: &Path, child_id: &str) -> Option<Value> {
     let raw = fs::read_to_string(fork_snapshot_path(data_dir, child_id)).ok()?;
     let parsed: Value = serde_json::from_str(&raw).ok()?;
@@ -4825,9 +5257,6 @@ fn hydrate_fork_history<'a>(
             None => return,
         };
         let mode = fork_from.get("mode").and_then(|v| v.as_str()).unwrap_or("native");
-        if mode == "soft" {
-            return;
-        }
         let parent_id = match fork_from
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -4875,13 +5304,7 @@ fn hydrate_fork_history<'a>(
             {
                 visited.insert(parent_id.clone());
                 hydrate_fork_history(state, store, &parent_id, &mut pconv, visited, depth + 1).await;
-                let cutoff = fork_from.get("point").and_then(|p| {
-                    if p.get("kind").and_then(|v| v.as_str()) == Some("turn") {
-                        p.get("turnId").and_then(|v| v.as_str())
-                    } else {
-                        None
-                    }
-                });
+                let cutoff = extract_fork_cutoff_turn_id(fork_from);
                 let (turns, msgs) = slice_conv_for_fork(&pconv, cutoff);
                 if !msgs.is_empty() {
                     let pt = if !parent_title_hint.is_empty() {
@@ -5183,11 +5606,12 @@ mod acceptance_tests {
                 "codex:local:s1": { "title": "重要对话", "category": "old-cat" }
             }
         });
+        let new_cats = vec!["new-cat".to_string(), "extra-tag".to_string()];
         let (outer, slots, has_agy) = move_session_project_in_store(
             &mut store,
             "openai:local:slot1",
             "D:\\ProjB",
-            Some("new-cat"),
+            Some(&new_cats),
         );
         assert_eq!(outer, "codex:local:s1");
         assert_eq!(has_agy, false);
@@ -5201,7 +5625,8 @@ mod acceptance_tests {
         assert_eq!(rec["assembly"]["presetId"], "orch-1");
         assert_eq!(rec["activeBackend"]["sessionId"], "openai:local:slot1");
         assert_eq!(rec["relaySegments"].as_array().unwrap().len(), 1);
-        assert_eq!(store["sessionPrefs"]["codex:local:s1"]["category"], "new-cat");
+        assert!(store["sessionPrefs"]["codex:local:s1"].get("category").is_none());
+        assert_eq!(store["sessionPrefs"]["codex:local:s1"]["categories"], json!(["new-cat", "extra-tag"]));
         assert_eq!(store["sessionPrefs"]["codex:local:s1"]["title"], "重要对话");
         assert_eq!(store["projects"]["D:\\ProjB"]["name"], "ProjB");
     }
@@ -5215,5 +5640,64 @@ mod acceptance_tests {
             "plan"
         );
         assert_eq!(resolve_default_permission_mode(&json!({}), &json!({})), "");
+    }
+
+    #[test]
+    fn extracts_cutoff_turn_for_native_and_soft_forks() {
+        assert_eq!(
+            extract_fork_cutoff_turn_id(&json!({ "point": { "kind": "snapshot_turn", "turnId": "turn-1f46d396" } })),
+            Some("turn-1f46d396")
+        );
+        assert_eq!(
+            extract_fork_cutoff_turn_id(&json!({ "point": { "kind": "turn", "turnId": "turn-abc" } })),
+            Some("turn-abc")
+        );
+        assert_eq!(
+            extract_fork_cutoff_turn_id(&json!({ "point": { "kind": "latest" } })),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_bounded_soft_fork_context_markdown_preserving_first_and_recent_messages() {
+        let msgs = vec![
+            json!({ "role": "user", "text": "拉取无人门店流水" }),
+            json!({ "role": "assistant", "text": "已拉取完成" }),
+            json!({ "role": "system", "text": "应忽略系统消息" }),
+        ];
+        let md = build_soft_fork_context_markdown("无人门店流水拉取", &msgs, 4000);
+        assert!(md.starts_with("Content of dev-epoch://soft-fork-context.md:\n"));
+        assert!(md.ends_with("<!-- /dev-epoch-context -->"));
+        assert!(md.contains("继承自「无人门店流水拉取」"));
+        assert!(md.contains("拉取无人门店流水"));
+        assert!(md.contains("已拉取完成"));
+        assert!(!md.contains("应忽略系统消息"));
+
+        assert_eq!(
+            build_soft_fork_context_markdown("空父对话", &[json!({ "role": "user", "text": "   " })], 4000),
+            ""
+        );
+
+        let long_msgs = vec![
+            json!({ "role": "user", "text": "最初目标：统计无人门店销售额" }),
+            json!({ "role": "assistant", "text": "A".repeat(800) }),
+            json!({ "role": "user", "text": "中间追问" }),
+            json!({ "role": "assistant", "text": "B".repeat(800) }),
+            json!({ "role": "user", "text": "最新结论：保留按门店汇总" }),
+        ];
+        let bounded = build_soft_fork_context_markdown("无人门店流水拉取", &long_msgs, 700);
+        assert!(bounded.contains("最初目标：统计无人门店销售额"));
+        assert!(bounded.contains("最新结论：保留按门店汇总"));
+        assert!(bounded.contains("已省略"));
+    }
+
+    #[test]
+    fn normalizes_composer_max_lines_setting() {
+        assert_eq!(normalize_composer_max_lines(&json!(8)), Some(8));
+        assert_eq!(normalize_composer_max_lines(&json!(1)), Some(2));
+        assert_eq!(normalize_composer_max_lines(&json!(99)), Some(20));
+        assert_eq!(normalize_composer_max_lines(&json!("12")), Some(12));
+        assert_eq!(normalize_composer_max_lines(&json!(0)), None);
+        assert_eq!(normalize_composer_max_lines(&json!(null)), None);
     }
 }

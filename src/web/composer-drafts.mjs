@@ -216,3 +216,13 @@ export function applyPendingConfigToConv(sessionId, conv) {
     configOptions: patched.configOptions ?? conv.configOptions,
   };
 }
+
+export const DEFAULT_COMPOSER_MAX_LINES = 8;
+export const MIN_COMPOSER_MAX_LINES = 2;
+export const MAX_COMPOSER_MAX_LINES = 20;
+
+export function normalizeComposerMaxLines(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return DEFAULT_COMPOSER_MAX_LINES;
+  return Math.max(MIN_COMPOSER_MAX_LINES, Math.min(MAX_COMPOSER_MAX_LINES, Math.round(num)));
+}

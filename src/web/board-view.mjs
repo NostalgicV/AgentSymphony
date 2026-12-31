@@ -2,24 +2,30 @@ import * as React from 'react';
 import { bridge } from './bridge.mjs';
 import { StudioSelect } from './studio-select.mjs';
 import { listWorkspaces } from '../core/workspaces.mjs';
+import { useWorkspaceRepos } from './workspace-repos.mjs';
 import {
   BOARD_STATUSES,
   BOARD_STATUS_MAP,
   UNCATEGORIZED_ID,
   UNCATEGORIZED_META,
+  UNASSIGNED_REPO_ID,
+  UNASSIGNED_REPO_LABEL,
   VALID_MANUAL_BOARD_STATUSES,
   buildBoardThreads,
+  cleanCategoryIds,
+  cleanRepos,
   filterBoardThreads,
   formatBoardMarkdown,
+  getCategories,
   hasWorkspaceCategories,
   hexToRgba,
-  resolveCategory,
   shortWorkspaceName,
 } from '../shared/board-shared.mjs';
 
 const h = React.createElement;
 const BOARD_MODE_KEY = 'wb-board-view-mode';
 const BOARD_LAYOUT_KEY = 'wb-board-cat-layout';
+const BOARD_GROUPBY_KEY = 'wb-board-cat-groupby';
 const DONE_COLLAPSED_KEY = 'wb-board-done-collapsed';
 const BOARD_FILTERS_KEY = 'wb-board-filters-v1';
 const BOARD_SAVED_VIEWS_KEY = 'wb-board-saved-views-v1';
@@ -28,6 +34,7 @@ const MAX_INLINE_WORKSPACE_TABS = 6;
 const DEFAULT_FILTER_STATE = {
   workspace: '',
   category: '',
+  repo: '',
   timeRange: 'all',
   showArchived: false,
   onlyActive: false,
@@ -55,6 +62,7 @@ function readModeFilters(mode) {
   return {
     workspace: typeof entry.workspace === 'string' ? entry.workspace : '',
     category: typeof entry.category === 'string' ? entry.category : '',
+    repo: typeof entry.repo === 'string' ? entry.repo : '',
     timeRange: ['all', 'today', '7d', '30d'].includes(entry.timeRange) ? entry.timeRange : 'all',
     showArchived: Boolean(entry.showArchived),
     onlyActive: Boolean(entry.onlyActive),
@@ -67,6 +75,7 @@ function saveModeFilters(mode, filters) {
   next[mode] = {
     workspace: filters.workspace || '',
     category: filters.category || '',
+    repo: filters.repo || '',
     timeRange: filters.timeRange || 'all',
     showArchived: Boolean(filters.showArchived),
     onlyActive: Boolean(filters.onlyActive),
@@ -84,7 +93,186 @@ function normWsKey(p) {
   return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
-const COLOR_PRESETS = ['#ef4444', '#f59e0b', '#10b981', '#0ea5e9', '#6366f1', '#8b5cf6', '#ec4899', '#64748b'];
+const COLOR_PRESETS = [
+  // Row 1: vivid primary hues
+  '#ef4444', '#f97316', '#f59e0b', '#eab308',
+  '#84cc16', '#22c55e', '#10b981', '#14b8a6',
+  '#06b6d4', '#0ea5e9', '#3b82f6', '#6366f1',
+  // Row 2: rich secondary / deep / neutral hues
+  '#8b5cf6', '#a855f7', '#d946ef', '#ec4899',
+  '#f43f5e', '#dc2626', '#c2410c', '#b45309',
+  '#15803d', '#0f766e', '#1d4ed8', '#64748b',
+];
+
+function normalizeHex(hex, fallback = '#6366f1') {
+  const clean = String(hex || '').trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(clean)) return clean;
+  if (/^#[0-9a-f]{3}$/.test(clean)) {
+    return `#${clean[1]}${clean[1]}${clean[2]}${clean[2]}${clean[3]}${clean[3]}`;
+  }
+  return fallback;
+}
+
+function hslToHex(hDeg, sPct, lPct) {
+  const s = sPct / 100;
+  const l = lPct / 100;
+  const k = n => (n + hDeg / 30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = n => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+  const toHex = x => Math.round(255 * x).toString(16).padStart(2, '0');
+  return `#${toHex(f(0))}${toHex(f(8))}${toHex(f(4))}`;
+}
+
+function hexToRgb(hex) {
+  const full = normalizeHex(hex).slice(1);
+  return [
+    parseInt(full.slice(0, 2), 16),
+    parseInt(full.slice(2, 4), 16),
+    parseInt(full.slice(4, 6), 16),
+  ];
+}
+
+function colorDist(hexA, hexB) {
+  const [r1, g1, b1] = hexToRgb(hexA);
+  const [r2, g2, b2] = hexToRgb(hexB);
+  const dr = r1 - r2;
+  const dg = g1 - g2;
+  const db = b1 - b2;
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+
+function pickNextColor(existingCats = [], excludeColor = '') {
+  const usedSet = new Set();
+  const usedList = [];
+  for (const cat of existingCats || []) {
+    const c = normalizeHex(cat?.color, '');
+    if (c && !usedSet.has(c)) {
+      usedSet.add(c);
+      usedList.push(c);
+    }
+  }
+  const ex = normalizeHex(excludeColor, '');
+  if (ex && !usedSet.has(ex)) usedList.push(ex);
+
+  // 1. Prefer unused curated presets maximizing visual distance from existing colors
+  const unusedPresets = COLOR_PRESETS.filter(c => !usedSet.has(c) && c !== ex);
+  if (unusedPresets.length > 0) {
+    if (!usedList.length) return unusedPresets[0];
+    let best = unusedPresets[0];
+    let bestMinDist = -1;
+    for (const cand of unusedPresets) {
+      let minDist = Infinity;
+      for (const u of usedList) {
+        minDist = Math.min(minDist, colorDist(cand, u));
+      }
+      if (minDist > bestMinDist) {
+        bestMinDist = minDist;
+        best = cand;
+      }
+    }
+    return best;
+  }
+
+  // 2. Beyond 24 tags: generate visually distinct golden-angle HSL colors (never repeat!)
+  let bestGen = hslToHex(((usedList.length + 1) * 137.508) % 360, 70, 48);
+  let bestGenDist = -1;
+  const baseIdx = usedList.length;
+  for (let step = 0; step < 36; step += 1) {
+    const hue = ((baseIdx + step) * 137.508 + 17) % 360;
+    const sat = 66 + (step % 3) * 8;
+    const light = 42 + (step % 4) * 5;
+    const cand = hslToHex(hue, sat, light);
+    if (usedSet.has(cand) || cand === ex) continue;
+    let minDist = Infinity;
+    for (const u of usedList) {
+      minDist = Math.min(minDist, colorDist(cand, u));
+    }
+    if (minDist > bestGenDist) {
+      bestGenDist = minDist;
+      bestGen = cand;
+    }
+  }
+  return bestGen;
+}
+
+function buildUsedColorMap(cats = [], excludeCatId = '') {
+  const map = new Map();
+  for (const cat of cats || []) {
+    if (!cat || (excludeCatId && cat.id === excludeCatId)) continue;
+    const hex = normalizeHex(cat.color, '');
+    if (!hex) continue;
+    if (!map.has(hex)) map.set(hex, []);
+    if (cat.name) map.get(hex).push(cat.name);
+  }
+  return map;
+}
+
+function findDuplicateColorUpdates(cats = []) {
+  const seen = new Set();
+  const virtualList = [];
+  const updates = [];
+  for (const cat of cats || []) {
+    const cur = normalizeHex(cat?.color, '#6366f1');
+    if (!seen.has(cur)) {
+      seen.add(cur);
+      virtualList.push({ color: cur });
+    } else {
+      const nextColor = pickNextColor(virtualList, cur);
+      seen.add(nextColor);
+      virtualList.push({ color: nextColor });
+      updates.push({ id: cat.id, name: cat.name, color: nextColor });
+    }
+  }
+  return updates;
+}
+
+function LabelColorSwatchRow({ value, onChange, usedMap = null, existingCats = [], disabled = false, compact = false }) {
+  const current = normalizeHex(value);
+  return h('div', { className: `bd-color-palette-wrap ${compact ? 'compact' : ''}`, 'data-label-color-palette': '1' },
+    h('div', { className: 'bd-color-palette' },
+      COLOR_PRESETS.map(hex => {
+        const active = current === hex;
+        const usedBy = usedMap?.get(hex);
+        const isUsed = Boolean(usedBy?.length) && !active;
+        return h('button', {
+          key: hex,
+          type: 'button',
+          disabled,
+          className: `bd-color-swatch ${active ? 'active' : ''} ${isUsed ? 'used' : ''}`,
+          'data-color-swatch': hex,
+          'aria-label': `选择颜色 ${hex}${usedBy?.length ? `（已用于 ${usedBy.join('、')}）` : ''}`,
+          'aria-pressed': active,
+          title: usedBy?.length ? `${hex} · 已用于：${usedBy.join('、')}` : hex,
+          style: { background: hex },
+          onClick: () => onChange?.(hex),
+        });
+      })),
+    h('div', { className: 'bd-color-palette-actions' },
+      h('button', {
+        type: 'button',
+        disabled,
+        className: 'bd-custom-color-btn',
+        'data-color-shuffle-btn': '1',
+        title: '自动分配一个未使用的高区分度新颜色',
+        onClick: () => onChange?.(pickNextColor(existingCats, current)),
+      }, '换一色'),
+      h('label', {
+        className: `bd-custom-color-btn ${!COLOR_PRESETS.includes(current) ? 'active' : ''}`,
+        title: `自定义颜色（当前 ${current}）`,
+      },
+      h('input', {
+        type: 'color',
+        disabled,
+        value: current,
+        'aria-label': '自定义标签颜色',
+        onChange: e => onChange?.(normalizeHex(e.target.value, current)),
+      }),
+      h('span', {
+        className: 'bd-custom-color-dot',
+        style: { background: current },
+      }),
+      !compact ? h('span', null, '自定义') : null)));
+}
 
 function fmtRelative(ms) {
   if (!ms) return '';
@@ -175,6 +363,7 @@ export function DualBoardView({
     return {
       workspace: resolvedWs,
       category: resolvedCat,
+      repo: selection.repo !== undefined ? (selection.repo || '') : (hasExplicitScope ? '' : (persisted.repo || '')),
       timeRange: selection.timeRange !== undefined ? selection.timeRange : (hasExplicitScope ? 'all' : persisted.timeRange),
       showArchived: selection.showArchived !== undefined ? Boolean(selection.showArchived) : (hasExplicitScope ? false : persisted.showArchived),
       onlyActive: selection.onlyActive !== undefined
@@ -187,11 +376,15 @@ export function DualBoardView({
   const [catLayout, setCatLayout] = React.useState(() => (
     readStorage(BOARD_LAYOUT_KEY, 'columns') === 'list' ? 'list' : 'columns'
   ));
+  const [catGroupBy, setCatGroupBy] = React.useState(() => (
+    readStorage(BOARD_GROUPBY_KEY, 'category') === 'repo' ? 'repo' : 'category'
+  ));
   const [doneCollapsed, setDoneCollapsed] = React.useState(() => readStorage(DONE_COLLAPSED_KEY, '0') === '1');
 
   const [query, setQuery] = React.useState(selection.query || '');
   const [workspace, setWorkspace] = React.useState(initialFilters.workspace);
   const [categoryFilter, setCategoryFilter] = React.useState(initialFilters.category);
+  const [repoFilter, setRepoFilter] = React.useState(initialFilters.repo);
   const [timeRange, setTimeRange] = React.useState(initialFilters.timeRange);
   const [showArchived, setShowArchived] = React.useState(initialFilters.showArchived);
   const [onlyActive, setOnlyActive] = React.useState(initialFilters.onlyActive);
@@ -220,7 +413,17 @@ export function DualBoardView({
   const [newCatColor, setNewCatColor] = React.useState('#6366f1');
   const [newCatScope, setNewCatScope] = React.useState('');
   const [catMenuId, setCatMenuId] = React.useState(null);
+  const [inlineColorOpen, setInlineColorOpen] = React.useState(false);
+  const [mgrRowColorId, setMgrRowColorId] = React.useState('');
+  const [mgrRowColorPos, setMgrRowColorPos] = React.useState(null);
   const [catDrafts, setCatDrafts] = React.useState({});
+  const [catManagerOpen, setCatManagerOpen] = React.useState(false);
+  const [catManagerScope, setCatManagerScope] = React.useState('');
+  const [mgrNewName, setMgrNewName] = React.useState('');
+  const [mgrNewColor, setMgrNewColor] = React.useState(() => COLOR_PRESETS[0]);
+  const [confirmDeleteCatId, setConfirmDeleteCatId] = React.useState('');
+  const [insRepoDraft, setInsRepoDraft] = React.useState('');
+  const draggedFromColRef = React.useRef('');
 
   // Inspector drafts
   const [summaryDraft, setSummaryDraft] = React.useState('');
@@ -240,6 +443,11 @@ export function DualBoardView({
     const closeMenus = e => {
       if (!e.target?.closest?.('.bd-quick-cat-wrap')) setQuickCatCardId(null);
       if (!e.target?.closest?.('.bd-col-menu-wrap')) setCatMenuId(null);
+      if (!e.target?.closest?.('.bd-inline-color-wrap')) setInlineColorOpen(false);
+      if (!e.target?.closest?.('.bd-mgr-row-color-wrap') && !e.target?.closest?.('[data-mgr-row-color-pop]')) {
+        setMgrRowColorId('');
+        setMgrRowColorPos(null);
+      }
     };
     document.addEventListener('pointerdown', closeMenus);
     return () => document.removeEventListener('pointerdown', closeMenus);
@@ -247,8 +455,8 @@ export function DualBoardView({
 
   // Persist per-mode filters whenever changed
   React.useEffect(() => {
-    saveModeFilters(viewMode, { workspace, category: categoryFilter, timeRange, showArchived, onlyActive });
-  }, [viewMode, workspace, categoryFilter, timeRange, showArchived, onlyActive]);
+    saveModeFilters(viewMode, { workspace, category: categoryFilter, repo: repoFilter, timeRange, showArchived, onlyActive });
+  }, [viewMode, workspace, categoryFilter, repoFilter, timeRange, showArchived, onlyActive]);
 
   const switchMode = next => {
     if (next === viewMode) return;
@@ -258,9 +466,15 @@ export function DualBoardView({
     // Keep current workspace if already narrowed; otherwise restore target mode's remembered workspace
     if (!workspace && savedNext.workspace) setWorkspace(savedNext.workspace);
     setCategoryFilter(savedNext.category);
+    setRepoFilter(savedNext.repo || '');
     setTimeRange(savedNext.timeRange);
     setShowArchived(savedNext.showArchived);
     setOnlyActive(savedNext.onlyActive);
+  };
+
+  const switchCatGroupBy = next => {
+    setCatGroupBy(next);
+    writeStorage(BOARD_GROUPBY_KEY, next);
   };
 
   const applyViewPreset = preset => {
@@ -406,7 +620,7 @@ export function DualBoardView({
     return { list, allCount, allRunning, allAttention, otherActive, otherAttention };
   }, [workspaces, threads, showArchived, workspace]);
 
-  // Per-category pill counts inside the active workspace scope
+  // Per-label counts inside the active workspace scope (a multi-label thread counts in each label)
   const categoryPillCounts = React.useMemo(() => {
     const scopeList = filterBoardThreads(threads, { workspace, showArchived, timeRange });
     const map = new Map();
@@ -414,8 +628,11 @@ export function DualBoardView({
     let uncat = 0;
     for (const t of scopeList) {
       total += 1;
-      if (t.category === UNCATEGORIZED_ID) uncat += 1;
-      else map.set(t.category, (map.get(t.category) || 0) + 1);
+      const cats = Array.isArray(t.categories) ? t.categories : [];
+      if (!cats.length) uncat += 1;
+      else {
+        for (const cid of cats) map.set(cid, (map.get(cid) || 0) + 1);
+      }
     }
     return { total, uncat, map };
   }, [threads, workspace, showArchived, timeRange]);
@@ -427,28 +644,103 @@ export function DualBoardView({
   };
 
   const openAddCategory = () => {
-    setNewCatScope(workspace || '');
+    const scope = workspace || '';
+    const existing = getCategories(data?.store || {}, scope);
+    setNewCatScope(scope);
     setNewCatName('');
+    setNewCatColor(pickNextColor(existing));
+    setInlineColorOpen(false);
     setAddingCat(true);
   };
 
-  const filteredThreads = React.useMemo(() => filterBoardThreads(threads, {
-    query,
-    workspace,
-    category: categoryFilter,
-    timeRange,
-    showArchived,
-    onlyActive,
-  }), [threads, query, workspace, categoryFilter, timeRange, showArchived, onlyActive]);
+  const openCatManager = (targetScope = workspace || '') => {
+    const scope = targetScope || '';
+    const existing = getCategories(data?.store || {}, scope);
+    setCatManagerScope(scope);
+    setMgrNewName('');
+    setMgrNewColor(pickNextColor(existing));
+    setMgrRowColorId('');
+    setConfirmDeleteCatId('');
+    setCatMenuId(null);
+    setCatManagerOpen(true);
+  };
+
+  const managerCats = React.useMemo(
+    () => (catManagerOpen ? getCategories(data?.store || {}, catManagerScope) : []),
+    [catManagerOpen, data?.store, catManagerScope],
+  );
+  const managerUsedColorMap = React.useMemo(() => buildUsedColorMap(managerCats), [managerCats]);
+  const managerDupUpdates = React.useMemo(() => findDuplicateColorUpdates(managerCats), [managerCats]);
+  const inlineScopeCats = React.useMemo(
+    () => (addingCat ? getCategories(data?.store || {}, workspace || newCatScope || '') : []),
+    [addingCat, data?.store, workspace, newCatScope],
+  );
+  const inlineUsedColorMap = React.useMemo(() => buildUsedColorMap(inlineScopeCats), [inlineScopeCats]);
+  const managerIsCustomized = Boolean(catManagerScope && hasWorkspaceCategories(data?.store, catManagerScope));
+  const managerUsageCounts = React.useMemo(() => {
+    const map = new Map();
+    if (!catManagerOpen) return map;
+    const scopeKey = normWsKey(catManagerScope);
+    for (const t of threads) {
+      if (scopeKey) {
+        if (normWsKey(t.cwd) !== scopeKey) continue;
+      } else if (hasWorkspaceCategories(data?.store, t.cwd)) {
+        continue;
+      }
+      for (const cid of t.categories || []) {
+        map.set(cid, (map.get(cid) || 0) + 1);
+      }
+    }
+    return map;
+  }, [catManagerOpen, catManagerScope, threads, data?.store]);
 
   const selectedThread = React.useMemo(
     () => (selectedId ? threads.find(t => t.id === selectedId) || null : null),
     [selectedId, threads],
   );
+  const activeWsRepos = useWorkspaceRepos(workspace, data?.store);
+  const selectedThreadRepos = useWorkspaceRepos(selectedThread?.cwd || '', data?.store);
+
+  const filteredThreads = React.useMemo(() => filterBoardThreads(threads, {
+    query,
+    workspace,
+    category: categoryFilter,
+    repo: repoFilter,
+    timeRange,
+    showArchived,
+    onlyActive,
+  }), [threads, query, workspace, categoryFilter, repoFilter, timeRange, showArchived, onlyActive]);
+
+  // Combined list of repos in current scope (configured/scanned + any repo assigned on visible threads)
+  const scopeRepoNames = React.useMemo(() => {
+    const names = new Set();
+    if (workspace) {
+      for (const r of activeWsRepos) if (r?.name) names.add(r.name);
+    }
+    const scopeList = workspace ? filterBoardThreads(threads, { workspace, showArchived: true }) : threads;
+    for (const t of scopeList) {
+      for (const r of t.repos || []) if (r) names.add(r);
+    }
+    return [...names].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  }, [workspace, activeWsRepos, threads]);
+
+  const repoPillCounts = React.useMemo(() => {
+    const scopeList = filterBoardThreads(threads, { workspace, showArchived, timeRange });
+    const map = new Map();
+    let unassigned = 0;
+    for (const t of scopeList) {
+      if (!t.repos?.length) unassigned += 1;
+      else {
+        for (const r of t.repos) map.set(r, (map.get(r) || 0) + 1);
+      }
+    }
+    return { map, unassigned, total: scopeList.length };
+  }, [threads, workspace, showArchived, timeRange]);
 
   React.useEffect(() => {
     setSummaryDraft(selectedThread?.summary || '');
     setTagDraft('');
+    setInsRepoDraft('');
   }, [selectedThread?.id, selectedThread?.summary]);
 
   const counts = React.useMemo(() => {
@@ -501,14 +793,25 @@ export function DualBoardView({
       await reload?.();
       const scopeHint = targetWs ? `「${shortWorkspaceName(targetWs, data?.store?.projects)}」` : '默认模板';
       if (action === 'add') {
+        const existingAfter = [
+          ...getCategories(data?.store || {}, targetWs || ''),
+          { color: extra.color },
+        ];
+        const nextAuto = pickNextColor(existingAfter, extra.color || '');
         setNewCatName('');
+        setNewCatColor(nextAuto);
+        setMgrNewName('');
+        setMgrNewColor(nextAuto);
+        setInlineColorOpen(false);
         setAddingCat(false);
-        setNotice(`已在 ${scopeHint} 新增分类「${extra.name}」`);
+        setNotice(`已在 ${scopeHint} 新增标签「${extra.name}」`);
       } else if (action === 'remove') {
+        setConfirmDeleteCatId('');
         if (categoryFilter === id) setCategoryFilter('');
-        setNotice(`已从 ${scopeHint} 删除分类，相关对话已移至「未分类」`);
+        setNotice(`已从 ${scopeHint} 删除标签，相关对话已移除该标签`);
       } else if (action === 'reset') {
-        setNotice(`已将 ${scopeHint} 恢复为默认分类`);
+        setConfirmDeleteCatId('');
+        setNotice(`已将 ${scopeHint} 恢复为默认标签`);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -524,10 +827,39 @@ export function DualBoardView({
     void runCategory('add', '', { name: clean, color: newCatColor }, targetWs);
   };
 
+  const dedupeManagerColors = async () => {
+    if (busy || !managerDupUpdates.length) return;
+    setBusy(true);
+    setError('');
+    try {
+      for (const u of managerDupUpdates) {
+        await bridge.post('/categories', {
+          action: 'recolor',
+          id: u.id,
+          workspace: catManagerScope || '',
+          color: u.color,
+        });
+      }
+      await reload?.();
+      const virtualAll = [
+        ...managerCats.map(c => {
+          const hit = managerDupUpdates.find(u => u.id === c.id);
+          return hit ? { ...c, color: hit.color } : c;
+        }),
+      ];
+      setMgrNewColor(pickNextColor(virtualAll));
+      setNotice(`已为 ${managerDupUpdates.length} 个重复颜色的标签自动分配区分色`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const renameCategory = (cat) => {
     const clean = (catDrafts[cat.id] ?? cat.name).trim();
     if (!clean) {
-      setError('分类名称不能为空');
+      setError('标签名称不能为空');
       return;
     }
     if (clean === cat.name) return;
@@ -541,12 +873,13 @@ export function DualBoardView({
     });
   };
 
-  const startDrag = (e, thread) => {
+  const startDrag = (e, thread, fromCol = '') => {
     if (busy) {
       e.preventDefault();
       return;
     }
     draggedIdRef.current = thread.id;
+    draggedFromColRef.current = fromCol;
     setDraggedId(thread.id);
     e.dataTransfer.setData('text/plain', thread.id);
     e.dataTransfer.effectAllowed = 'move';
@@ -554,6 +887,7 @@ export function DualBoardView({
 
   const clearDrag = () => {
     draggedIdRef.current = null;
+    draggedFromColRef.current = '';
     setDraggedId(null);
     setDropCol(null);
   };
@@ -565,29 +899,72 @@ export function DualBoardView({
     if (dropCol !== colId) setDropCol(colId);
   };
 
+  const toggleThreadRepo = (thread, repoName) => {
+    if (!thread || !repoName) return;
+    const cur = Array.isArray(thread.repos) ? thread.repos : [];
+    const next = cur.includes(repoName) ? cur.filter(r => r !== repoName) : cleanRepos([...cur, repoName]);
+    void updatePref(thread.id, { repos: next });
+  };
+
+  const toggleThreadCategory = (thread, catId) => {
+    if (!thread) return;
+    const cur = Array.isArray(thread.categories) ? thread.categories : [];
+    if (catId === UNCATEGORIZED_ID) {
+      if (!cur.length) return;
+      void updatePref(thread.id, { categories: [] }, '已清空标签');
+      return;
+    }
+    const next = cur.includes(catId) ? cur.filter(c => c !== catId) : cleanCategoryIds([...cur, catId]);
+    void updatePref(thread.id, { categories: next });
+  };
+
   const onColDrop = (e, colId) => {
     const id = draggedIdRef.current || e.dataTransfer.getData('text/plain');
+    const fromCol = draggedFromColRef.current;
     clearDrag();
     if (!id) return;
     e.preventDefault();
     const thread = threads.find(t => t.id === id);
     if (!thread) return;
 
+    if (viewMode === 'category' && catGroupBy === 'repo') {
+      const cur = Array.isArray(thread.repos) ? thread.repos : [];
+      if (colId === UNASSIGNED_REPO_ID) {
+        if (!cur.length) return;
+        void updatePref(id, { repos: [] }, '已清空关联仓库');
+        return;
+      }
+      if (fromCol && fromCol !== UNASSIGNED_REPO_ID && fromCol !== colId) {
+        const next = cleanRepos([...cur.filter(r => r !== fromCol), colId]);
+        void updatePref(id, { repos: next }, `已移至仓库「${colId}」`);
+        return;
+      }
+      if (cur.includes(colId)) return;
+      void updatePref(id, { repos: cleanRepos([...cur, colId]) }, `已关联仓库「${colId}」`);
+      return;
+    }
+
     if (viewMode === 'category') {
+      const cur = Array.isArray(thread.categories) ? thread.categories : [];
       if (colId === UNCATEGORIZED_ID) {
-        if (thread.category === UNCATEGORIZED_ID) return;
-        void updatePref(id, { category: '' }, '已移入「未分类」');
+        if (!cur.length) return;
+        void updatePref(id, { categories: [] }, '已清空标签');
         return;
       }
       const wsCats = thread.workspaceCategories || [];
       const targetMeta = wsCats.find(c => c.id === colId);
       if (!targetMeta) {
         const colObj = categories.find(c => c.id === colId);
-        setNotice(`「${colObj?.name || colId}」不属于 ${thread.workspaceName || '该对话所在'} 工作区的分类，请先切换到该工作区添加`);
+        setNotice(`「${colObj?.name || colId}」不属于 ${thread.workspaceName || '该对话所在'} 工作区的标签，请先切换到该工作区添加`);
         return;
       }
-      if (thread.category === colId) return;
-      void updatePref(id, { category: colId }, `已移入「${targetMeta.name}」`);
+      if (fromCol && fromCol !== UNCATEGORIZED_ID && fromCol !== colId && cur.includes(fromCol)) {
+        const next = cleanCategoryIds([...cur.filter(c => c !== fromCol), colId]);
+        void updatePref(id, { categories: next }, `已移至标签「${targetMeta.name}」`);
+        return;
+      }
+      if (cur.includes(colId)) return;
+      void updatePref(id, { categories: cleanCategoryIds([...cur, colId]) }, `已添加标签「${targetMeta.name}」`);
       return;
     }
 
@@ -670,20 +1047,24 @@ export function DualBoardView({
     URL.revokeObjectURL(url);
   };
 
-  const hasFilters = Boolean(query.trim() || workspace || categoryFilter || timeRange !== 'all' || showArchived || onlyActive);
+  const hasFilters = Boolean(query.trim() || workspace || categoryFilter || repoFilter || timeRange !== 'all' || showArchived || onlyActive);
 
   const clearFilters = () => {
     setQuery('');
     setWorkspace('');
     setCategoryFilter('');
+    setRepoFilter('');
     setTimeRange('all');
     setShowArchived(false);
     setOnlyActive(false);
   };
 
-  const renderCard = thread => {
+  const renderCard = (thread, cardKeyPrefix = '', colKey = '') => {
     const isSel = selectedId === thread.id;
-    const cat = thread.categoryMeta;
+    const catMetas = Array.isArray(thread.categoryMetas) && thread.categoryMetas.length
+      ? thread.categoryMetas
+      : [];
+    const catIds = Array.isArray(thread.categories) ? thread.categories : [];
     const wsCats = thread.workspaceCategories || [];
     const statusInfo = BOARD_STATUS_MAP.get(thread.boardColumn);
     const dotCls = statusDotClass(thread);
@@ -693,14 +1074,14 @@ export function DualBoardView({
     const delFailed = thread.delegationStats.failed;
 
     return h('div', {
-      key: thread.id,
+      key: cardKeyPrefix ? `${cardKeyPrefix}::${thread.id}` : thread.id,
       className: `bd-card ${isSel ? 'selected' : ''} ${draggedId === thread.id ? 'dragging' : ''} ${thread.boardColumn === 'attention' ? 'attention' : ''} ${thread.isArchived ? 'archived' : ''} ${thread.isFork ? 'is-fork' : ''}`,
       'data-board-card': thread.id,
       'data-board-fork': thread.isFork ? '1' : undefined,
-      'data-board-col': viewMode === 'status' ? thread.boardColumn : thread.category,
+      'data-board-col': colKey || (viewMode === 'status' ? thread.boardColumn : thread.category),
       'data-epoch-session-id': thread.id,
       draggable: !busy,
-      onDragStart: e => startDrag(e, thread),
+      onDragStart: e => startDrag(e, thread, colKey),
       onDragEnd: clearDrag,
       onClick: () => setSelectedId(isSel ? null : thread.id),
     },
@@ -754,41 +1135,79 @@ export function DualBoardView({
             ].filter(Boolean).join(' · '))
         : null,
 
-    // Category pill (always uses THIS conversation's workspace categories) + workspace + age
+    // Label pills (multi-select popover using THIS conversation's workspace labels) + workspace + age
     h('div', { className: 'bd-card-meta' },
-      h('div', { className: 'bd-quick-cat-wrap', onClick: e => e.stopPropagation() },
-        h('button', {
-          type: 'button',
-          className: 'bd-cat-pill',
-          'data-quick-cat-btn': thread.id,
-          title: `点击切换分类（${thread.workspaceName || '默认'}工作区）`,
-          style: {
-            background: hexToRgba(cat.color, 0.14),
-            color: cat.color,
-            borderColor: hexToRgba(cat.color, 0.3),
-          },
-          onClick: () => setQuickCatCardId(prev => prev === thread.id ? null : thread.id),
-        },
-        h('span', { className: 'bd-cat-dot', style: { background: cat.color } }),
-        cat.name),
-        quickCatCardId === thread.id ? h('div', { className: 'bd-quick-cat-pop', 'data-quick-cat-pop': '1' },
-          [...wsCats, UNCATEGORIZED_META].map(c => h('button', {
-            key: c.id,
-            type: 'button',
-            className: `bd-quick-cat-opt ${thread.category === c.id ? 'active' : ''}`,
-            onClick: () => {
-              setQuickCatCardId(null);
-              void updatePref(thread.id, { category: c.id === UNCATEGORIZED_ID ? '' : c.id }, `已移入「${c.name}」`);
+      h('div', { className: 'bd-quick-cat-wrap bd-multi-cat-wrap', onClick: e => e.stopPropagation() },
+        catMetas.length
+          ? h('button', {
+              type: 'button',
+              className: 'bd-cat-pills-trigger',
+              'data-quick-cat-btn': thread.id,
+              title: `标签：${catMetas.map(c => c.name).join('、')}（点击多选修改）`,
+              onClick: () => setQuickCatCardId(prev => prev === thread.id ? null : thread.id),
             },
-          },
-          h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
-          h('span', null, c.name)))) : null),
+            catMetas.slice(0, 3).map(cm => h('span', {
+              key: cm.id,
+              className: 'bd-cat-pill',
+              style: {
+                background: hexToRgba(cm.color, 0.14),
+                color: cm.color,
+                borderColor: hexToRgba(cm.color, 0.3),
+              },
+            },
+            h('span', { className: 'bd-cat-dot', style: { background: cm.color } }),
+            cm.name)),
+            catMetas.length > 3 ? h('span', { className: 'bd-cat-pill muted' }, `+${catMetas.length - 3}`) : null)
+          : h('button', {
+              type: 'button',
+              className: 'bd-cat-pill',
+              'data-quick-cat-btn': thread.id,
+              title: `点击添加标签（${thread.workspaceName || '默认'}工作区）`,
+              style: {
+                background: hexToRgba(UNCATEGORIZED_META.color, 0.12),
+                color: UNCATEGORIZED_META.color,
+                borderColor: hexToRgba(UNCATEGORIZED_META.color, 0.28),
+              },
+              onClick: () => setQuickCatCardId(prev => prev === thread.id ? null : thread.id),
+            },
+            h('span', { className: 'bd-cat-dot', style: { background: UNCATEGORIZED_META.color } }),
+            UNCATEGORIZED_META.name),
+        quickCatCardId === thread.id ? h('div', { className: 'bd-quick-cat-pop', 'data-quick-cat-pop': '1' },
+          h('div', { className: 'bd-quick-cat-head' },
+            h('span', null, '标签（多选）'),
+            catIds.length > 0 ? h('button', {
+              type: 'button',
+              className: 'wb-link-btn',
+              style: { fontSize: '11px' },
+              onClick: () => toggleThreadCategory(thread, UNCATEGORIZED_ID),
+            }, '清空') : null),
+          wsCats.map(c => {
+            const on = catIds.includes(c.id);
+            return h('button', {
+              key: c.id,
+              type: 'button',
+              className: `bd-quick-cat-opt ${on ? 'active' : ''}`,
+              'data-quick-cat-opt': c.id,
+              'aria-pressed': on,
+              onClick: () => toggleThreadCategory(thread, c.id),
+            },
+            h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
+            h('span', { style: { flex: 1, textAlign: 'left' } }, c.name),
+            on ? h('span', { className: 'bd-opt-check', style: { color: c.color } }, '✓') : null);
+          })) : null),
       thread.workspaceName ? h('span', { className: 'bd-ws-label', title: thread.cwd }, thread.workspaceName) : null,
       h('span', { className: 'bd-age' }, fmtRelative(thread.lastActiveAtMs))),
 
-    // Tags + archived badge
-    (thread.tags.length > 0 || thread.isArchived) ? h('div', { className: 'bd-card-tags' },
+    // Repos + Tags + archived badge
+    ((thread.repos?.length > 0) || thread.tags.length > 0 || thread.isArchived) ? h('div', { className: 'bd-card-tags' },
       thread.isArchived ? h('span', { className: 'bd-tag archived' }, '已归档') : null,
+      (thread.repos || []).slice(0, 2).map(repo => h('span', {
+        key: `r:${repo}`,
+        className: 'bd-repo-chip',
+        title: `关联仓库：${repo}`,
+        onClick: e => { e.stopPropagation(); setRepoFilter(prev => prev === repo ? '' : repo); },
+      }, repo)),
+      (thread.repos || []).length > 2 ? h('span', { className: 'bd-repo-chip muted' }, `+${thread.repos.length - 2}仓`) : null,
       thread.tags.slice(0, 3).map(tag => h('span', { key: tag, className: 'bd-tag' }, `#${tag}`)),
       thread.tags.length > 3 ? h('span', { className: 'bd-tag muted' }, `+${thread.tags.length - 3}`) : null) : null,
 
@@ -872,17 +1291,66 @@ export function DualBoardView({
             }, `${items.length} 项已完成，点击展开`)
           : h('div', { className: 'bd-col-body' },
               items.length
-                ? items.map(renderCard)
+                ? items.map(t => renderCard(t))
                 : h('div', { className: 'bd-col-empty' }, col.desc)));
       }));
   };
 
   const renderCategoryColumns = () => {
+    if (catGroupBy === 'repo' && catLayout === 'columns') {
+      const repoCols = [
+        ...scopeRepoNames.map(name => ({ id: name, name, color: '#0ea5e9', isUnassigned: false })),
+        { id: UNASSIGNED_REPO_ID, name: UNASSIGNED_REPO_LABEL, color: '#94a3b8', isUnassigned: true },
+      ];
+      return h('div', { className: 'bd-lanes', 'data-board-view': 'repo' },
+        repoCols.map(col => {
+          const items = col.isUnassigned
+            ? filteredThreads.filter(t => !(t.repos?.length))
+            : filteredThreads.filter(t => (t.repos || []).includes(col.id));
+          return h('div', {
+            key: col.id,
+            role: 'region',
+            'aria-label': col.name,
+            className: `bd-col bd-col-cat ${dropCol === col.id ? 'drop-active' : ''}`,
+            'data-board-repo-col': col.id,
+            onDragOver: e => onColDragOver(e, col.id),
+            onDragLeave: e => { if (!e.currentTarget.contains(e.relatedTarget)) setDropCol(prev => prev === col.id ? null : prev); },
+            onDrop: e => onColDrop(e, col.id),
+          },
+          h('div', { className: 'bd-col-head' },
+            h('span', { className: 'st-col-dot', style: { background: col.color } }),
+            h('span', { className: 'st-col-name', title: col.name }, col.name),
+            h('span', { className: 'st-col-count' }, String(items.length)),
+            h('span', { className: 'st-spacer' }),
+            !col.isUnassigned ? h('button', {
+              type: 'button',
+              className: 'wb-icon-btn',
+              title: `导出「${col.name}」为 Markdown`,
+              onClick: () => setExportModal({ title: `${col.name} · 对话汇总`, groupBy: 'status' }),
+            }, '⤓') : null),
+          h('div', { className: 'bd-col-body' },
+            items.length
+              ? items.map(t => renderCard(t, col.id, col.id))
+              : h('div', { className: 'bd-col-empty' }, col.isUnassigned ? '所有对话都已指定仓库' : '拖入对话或点击详情多选关联')));
+        }));
+    }
+
     const allCols = [...categories, UNCATEGORIZED_META];
     const groups = new Map(allCols.map(c => [c.id, []]));
     for (const t of filteredThreads) {
-      const target = groups.has(t.category) ? t.category : UNCATEGORIZED_ID;
-      groups.get(target).push(t);
+      const catList = Array.isArray(t.categories) ? t.categories : [];
+      if (!catList.length) {
+        groups.get(UNCATEGORIZED_ID).push(t);
+      } else {
+        let placed = false;
+        for (const cid of catList) {
+          if (groups.has(cid)) {
+            groups.get(cid).push(t);
+            placed = true;
+          }
+        }
+        if (!placed) groups.get(UNCATEGORIZED_ID).push(t);
+      }
     }
 
     if (catLayout === 'list') {
@@ -892,13 +1360,16 @@ export function DualBoardView({
           : h('div', { className: 'bd-list-table' },
               h('div', { className: 'bd-list-head' },
                 h('span', null, '会话 / 状态'),
-                h('span', null, '分类'),
+                h('span', null, '标签'),
                 h('span', null, '工作区'),
                 h('span', null, '时间'),
                 h('span', { style: { textAlign: 'right' } }, '操作')),
               filteredThreads.map(t => {
                 const st = BOARD_STATUS_MAP.get(t.boardColumn);
-                const rowCats = [...(t.workspaceCategories || []), UNCATEGORIZED_META];
+                const rowCats = t.workspaceCategories || [];
+                const tCatIds = Array.isArray(t.categories) ? t.categories : [];
+                const tCatMetas = Array.isArray(t.categoryMetas) ? t.categoryMetas : [];
+                const listPopKey = `list::${t.id}`;
                 return h('div', {
                   key: t.id,
                   className: `bd-list-row ${selectedId === t.id ? 'selected' : ''}`,
@@ -921,16 +1392,59 @@ export function DualBoardView({
                         : t.tags.length
                           ? h('div', { className: 'bd-list-sub' }, t.tags.map(tag => `#${tag}`).join(' '))
                           : h('div', { className: 'bd-list-sub' }, `${st?.name || ''} · ${shortEngineLabel(t)}`))),
-                h('div', { onClick: e => e.stopPropagation() },
-                  h('select', {
-                    className: 'bd-inline-select',
-                    'aria-label': `修改 ${t.title} 分类`,
-                    value: t.category,
-                    onChange: e => {
-                      const val = e.target.value;
-                      void updatePref(t.id, { category: val === UNCATEGORIZED_ID ? '' : val }, '已更新分类');
-                    },
-                  }, rowCats.map(c => h('option', { key: c.id, value: c.id }, c.name)))),
+                h('div', { className: 'bd-quick-cat-wrap bd-multi-cat-wrap', onClick: e => e.stopPropagation() },
+                  h('button', {
+                    type: 'button',
+                    className: 'bd-cat-pills-trigger',
+                    'aria-label': `修改 ${t.title} 标签`,
+                    title: tCatMetas.length ? `标签：${tCatMetas.map(c => c.name).join('、')}` : '点击添加标签',
+                    onClick: () => setQuickCatCardId(prev => prev === listPopKey ? null : listPopKey),
+                  },
+                  tCatMetas.length
+                    ? [
+                        ...tCatMetas.slice(0, 2).map(cm => h('span', {
+                          key: cm.id,
+                          className: 'bd-cat-pill',
+                          style: {
+                            background: hexToRgba(cm.color, 0.14),
+                            color: cm.color,
+                            borderColor: hexToRgba(cm.color, 0.3),
+                          },
+                        },
+                        h('span', { className: 'bd-cat-dot', style: { background: cm.color } }),
+                        cm.name)),
+                        tCatMetas.length > 2 ? h('span', { key: '__more', className: 'bd-cat-pill muted' }, `+${tCatMetas.length - 2}`) : null,
+                      ]
+                    : h('span', {
+                        className: 'bd-cat-pill',
+                        style: {
+                          background: hexToRgba(UNCATEGORIZED_META.color, 0.12),
+                          color: UNCATEGORIZED_META.color,
+                          borderColor: hexToRgba(UNCATEGORIZED_META.color, 0.28),
+                        },
+                      }, '+ 标签')),
+                  quickCatCardId === listPopKey ? h('div', { className: 'bd-quick-cat-pop', 'data-quick-cat-pop': '1' },
+                    h('div', { className: 'bd-quick-cat-head' },
+                      h('span', null, '标签（多选）'),
+                      tCatIds.length > 0 ? h('button', {
+                        type: 'button',
+                        className: 'wb-link-btn',
+                        style: { fontSize: '11px' },
+                        onClick: () => toggleThreadCategory(t, UNCATEGORIZED_ID),
+                      }, '清空') : null),
+                    rowCats.map(c => {
+                      const on = tCatIds.includes(c.id);
+                      return h('button', {
+                        key: c.id,
+                        type: 'button',
+                        className: `bd-quick-cat-opt ${on ? 'active' : ''}`,
+                        'aria-pressed': on,
+                        onClick: () => toggleThreadCategory(t, c.id),
+                      },
+                      h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
+                      h('span', { style: { flex: 1, textAlign: 'left' } }, c.name),
+                      on ? h('span', { className: 'bd-opt-check', style: { color: c.color } }, '✓') : null);
+                    })) : null),
                 h('span', { className: 'bd-list-ws', title: t.cwd }, t.workspaceName || '—'),
                 h('span', { className: 'bd-age' }, fmtRelative(t.lastActiveAtMs)),
                 h('div', { className: 'bd-list-ops', onClick: e => e.stopPropagation() },
@@ -977,7 +1491,7 @@ export function DualBoardView({
           !isUncat ? h('button', {
             type: 'button',
             className: 'wb-icon-btn',
-            title: '编辑或删除分类',
+            title: '编辑或删除标签',
             'data-cat-menu-btn': cat.id,
             onClick: () => setCatMenuId(prev => prev === cat.id ? null : cat.id),
           }, '⋯') : null,
@@ -987,7 +1501,7 @@ export function DualBoardView({
               h('input', {
                 className: 'wb-input',
                 style: { flex: 1, minWidth: 0, fontSize: '12px', padding: '4px 8px' },
-                'aria-label': '分类名称',
+                'aria-label': '标签名称',
                 value: catDrafts[cat.id] ?? cat.name,
                 onChange: e => setCatDrafts(prev => ({ ...prev, [cat.id]: e.target.value })),
                 onKeyDown: e => { if (e.key === 'Enter' && !e.nativeEvent?.isComposing) renameCategory(cat); },
@@ -1012,11 +1526,17 @@ export function DualBoardView({
                 'data-cat-delete-btn': cat.id,
                 style: { color: 'var(--st-bad-ink)' },
                 onClick: () => void runCategory('remove', cat.id, {}, editTargetWs),
-              }, '删除'))) : null),
+              }, '删除')),
+            !workspace && !cat.scopeWorkspace ? h('button', {
+              type: 'button',
+              className: 'wb-link-btn',
+              style: { alignSelf: 'flex-start', fontSize: '11px' },
+              onClick: () => openCatManager(''),
+            }, '按工作区管理 / 删除标签…') : null) : null),
         h('div', { className: 'bd-col-body' },
           items.length
-            ? items.map(renderCard)
-            : h('div', { className: 'bd-col-empty' }, isUncat ? '所有对话都已归类' : '拖入对话或点击卡片分类')));
+            ? items.map(t => renderCard(t, cat.id, cat.id))
+            : h('div', { className: 'bd-col-empty' }, isUncat ? '所有对话都已打标签' : '拖入对话或点击卡片添加标签')));
       }));
   };
 
@@ -1062,17 +1582,29 @@ export function DualBoardView({
         h('button', { type: 'button', className: 'wb-btn wb-btn-primary', style: { flex: 1 }, onClick: () => openChat(t.id) }, '继续对话'),
         h('button', { type: 'button', className: 'wb-btn', onClick: () => openGraph(t.id) }, '关系图')),
 
-      // Category (scoped to this thread's workspace) & boardStatus fields
-      h('label', { className: 'bd-ins-field' },
-        h('span', { className: 'bd-ins-label' }, `分类${t.workspaceName ? `（${t.workspaceName}）` : ''}`),
-        h('select', {
-          className: 'wb-input',
-          value: t.category,
-          onChange: e => {
-            const val = e.target.value;
-            void updatePref(t.id, { category: val === UNCATEGORIZED_ID ? '' : val }, '已更新分类');
-          },
-        }, [...wsCats, UNCATEGORIZED_META].map(c => h('option', { key: c.id, value: c.id }, c.name)))),
+      // Multi-select labels (scoped to this thread's workspace) & boardStatus fields
+      h('div', { className: 'bd-ins-field' },
+        h('span', { className: 'bd-ins-label' }, `标签（可多选${t.workspaceName ? ` · ${t.workspaceName}` : ''}）`),
+        h('div', { className: 'bd-ins-tags', 'data-ins-labels': '1' },
+          wsCats.map(c => {
+            const on = (t.categories || []).includes(c.id);
+            return h('button', {
+              key: c.id,
+              type: 'button',
+              className: `bd-cat-toggle ${on ? 'active' : ''}`,
+              'data-ins-cat-toggle': c.id,
+              'aria-pressed': on,
+              style: on ? {
+                borderColor: hexToRgba(c.color, 0.5),
+                background: hexToRgba(c.color, 0.14),
+                color: c.color,
+              } : undefined,
+              onClick: () => toggleThreadCategory(t, c.id),
+            },
+            h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
+            on ? `✓ ${c.name}` : c.name);
+          }),
+          wsCats.length === 0 ? h('span', { style: { fontSize: '12px', color: 'var(--st-ink-3)' } }, '暂无标签，点击右上角「管理标签」添加') : null)),
 
       h('label', { className: 'bd-ins-field' },
         h('span', { className: 'bd-ins-label' }, '看板状态'),
@@ -1102,6 +1634,38 @@ export function DualBoardView({
           onChange: e => setSummaryDraft(e.target.value),
           onBlur: saveSummary,
         })),
+
+      // Multi-select repos
+      h('div', { className: 'bd-ins-field' },
+        h('span', { className: 'bd-ins-label' }, `关联仓库（可多选${t.workspaceName ? ` · ${t.workspaceName}` : ''}）`),
+        h('div', { className: 'bd-ins-tags' },
+          [...new Set([...selectedThreadRepos.map(r => r.name), ...(t.repos || [])])].sort((a, b) => a.localeCompare(b)).map(repoName => {
+            const on = (t.repos || []).includes(repoName);
+            return h('button', {
+              key: repoName,
+              type: 'button',
+              className: `bd-repo-toggle ${on ? 'active' : ''}`,
+              'data-ins-repo-toggle': repoName,
+              onClick: () => toggleThreadRepo(t, repoName),
+            }, on ? `✓ ${repoName}` : repoName);
+          }),
+          h('input', {
+            className: 'wb-input bd-tag-input',
+            placeholder: '+ 回车添加仓库',
+            value: insRepoDraft,
+            onChange: e => setInsRepoDraft(e.target.value),
+            onKeyDown: e => {
+              if (e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+                e.preventDefault();
+                const clean = insRepoDraft.trim().slice(0, 64);
+                if (!clean) return;
+                setInsRepoDraft('');
+                if (!(t.repos || []).includes(clean)) {
+                  void updatePref(t.id, { repos: cleanRepos([...(t.repos || []), clean]) });
+                }
+              }
+            },
+          }))),
 
       // Tags
       h('div', { className: 'bd-ins-field' },
@@ -1160,8 +1724,8 @@ export function DualBoardView({
           type: 'button',
           className: 'wb-btn wb-btn-sm',
           style: { marginLeft: 'auto' },
-          onClick: () => onNewChat({ cwd: t.cwd, category: t.category === UNCATEGORIZED_ID ? '' : t.category }),
-        }, '同类新对话') : null));
+          onClick: () => onNewChat({ cwd: t.cwd, categories: Array.isArray(t.categories) ? t.categories : [] }),
+        }, '同标签新对话') : null));
   };
 
   return h('div', { className: 'st-view bd-view', 'data-dual-board': '1' },
@@ -1187,7 +1751,7 @@ export function DualBoardView({
           className: `bd-mode-btn ${viewMode === 'category' ? 'active' : ''}`,
           'data-board-mode-btn': 'category',
           onClick: () => switchMode('category'),
-        }, '分类与检索')),
+        }, '标签与检索')),
 
       h('input', {
         className: 'wb-input bd-search',
@@ -1200,56 +1764,82 @@ export function DualBoardView({
 
       h('span', { className: 'st-spacer' }),
 
-      viewMode === 'category' ? h('div', { className: 'bd-layout-toggle' },
-        h('button', { type: 'button', className: catLayout === 'columns' ? 'active' : '', onClick: () => switchCatLayout('columns') }, '分列'),
-        h('button', { type: 'button', className: catLayout === 'list' ? 'active' : '', onClick: () => switchCatLayout('list') }, '列表')) : null,
+      viewMode === 'category' ? h(React.Fragment, null,
+        scopeRepoNames.length > 0 ? h('div', { className: 'bd-layout-toggle', title: '切换分列维度' },
+          h('button', { type: 'button', className: catGroupBy === 'category' ? 'active' : '', 'data-board-groupby': 'category', onClick: () => switchCatGroupBy('category') }, '按标签'),
+          h('button', { type: 'button', className: catGroupBy === 'repo' ? 'active' : '', 'data-board-groupby': 'repo', onClick: () => switchCatGroupBy('repo') }, '按仓库')) : null,
+        h('div', { className: 'bd-layout-toggle' },
+          h('button', { type: 'button', className: catLayout === 'columns' ? 'active' : '', onClick: () => switchCatLayout('columns') }, '分列'),
+          h('button', { type: 'button', className: catLayout === 'list' ? 'active' : '', onClick: () => switchCatLayout('list') }, '列表'))) : null,
 
       addingCat ? h('span', { className: 'bd-add-cat-inline', 'data-board-add-cat-form': '1' },
         !workspace ? h('select', {
           className: 'wb-input',
           style: { width: '116px', padding: '4px 6px', fontSize: '12px' },
-          'aria-label': '分类所属工作区',
+          'aria-label': '标签所属工作区',
           value: newCatScope,
-          onChange: e => setNewCatScope(e.target.value),
+          onChange: e => {
+            const nextScope = e.target.value;
+            setNewCatScope(nextScope);
+            setNewCatColor(pickNextColor(getCategories(data?.store || {}, nextScope)));
+          },
         },
         h('option', { value: '' }, '默认模板'),
         workspaces.map(w => h('option', { key: w.path, value: w.path }, w.name || w.path))) : h('span', { className: 'bd-scope-badge' }, currentWsLabel),
+        h('span', { className: 'bd-inline-color-wrap' },
+          h('button', {
+            type: 'button',
+            className: 'bd-inline-color-btn',
+            'data-inline-color-btn': '1',
+            title: `选择标签颜色（当前 ${normalizeHex(newCatColor)}）`,
+            'aria-label': '选择新标签颜色',
+            onClick: () => setInlineColorOpen(v => !v),
+          },
+          h('span', { className: 'bd-cat-dot', style: { background: normalizeHex(newCatColor), width: '11px', height: '11px' } })),
+          inlineColorOpen ? h('div', { className: 'bd-color-popover wide', 'data-inline-color-pop': '1' },
+            h(LabelColorSwatchRow, {
+              value: newCatColor,
+              usedMap: inlineUsedColorMap,
+              existingCats: inlineScopeCats,
+              onChange: hex => setNewCatColor(hex),
+            })) : null),
         h('input', {
           className: 'wb-input',
           style: { width: '120px', padding: '4px 8px' },
           autoFocus: true,
-          placeholder: '分类名称',
-          'aria-label': '新分类名称',
+          placeholder: '标签名称',
+          'aria-label': '新标签名称',
           value: newCatName,
           onChange: e => setNewCatName(e.target.value),
           onKeyDown: e => {
-            if (e.key === 'Escape') { setAddingCat(false); setNewCatName(''); }
+            if (e.key === 'Escape') { setAddingCat(false); setInlineColorOpen(false); setNewCatName(''); }
             if (e.key === 'Enter' && !e.nativeEvent?.isComposing) addCategory();
           },
         }),
-        h('input', {
-          type: 'color',
-          title: '分类颜色',
-          value: newCatColor,
-          style: { width: '24px', height: '24px', padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' },
-          onChange: e => setNewCatColor(e.target.value),
-        }),
         h('button', { type: 'button', className: 'wb-btn wb-btn-primary wb-btn-sm', disabled: busy || !newCatName.trim(), onClick: addCategory }, '添加'),
-        h('button', { type: 'button', className: 'wb-btn wb-btn-sm', onClick: () => { setAddingCat(false); setNewCatName(''); } }, '取消'))
-        : h('button', {
-            type: 'button',
-            className: 'wb-btn wb-btn-sm',
-            'data-board-add-cat': '1',
-            title: workspace ? `为「${currentWsLabel}」工作区新增分类` : '新增分类（可选择默认模板或指定工作区）',
-            onClick: openAddCategory,
-          }, workspace ? `＋ ${currentWsLabel} 分类` : '＋ 分类'),
+        h('button', { type: 'button', className: 'wb-btn wb-btn-sm', onClick: () => { setAddingCat(false); setInlineColorOpen(false); setNewCatName(''); } }, '取消'))
+        : h(React.Fragment, null,
+            h('button', {
+              type: 'button',
+              className: 'wb-btn wb-btn-sm',
+              'data-board-add-cat': '1',
+              title: workspace ? `为「${currentWsLabel}」工作区新增标签` : '新增标签（可选择默认模板或指定工作区）',
+              onClick: openAddCategory,
+            }, workspace ? `＋ ${currentWsLabel} 标签` : '＋ 标签'),
+            h('button', {
+              type: 'button',
+              className: 'wb-btn wb-btn-sm',
+              'data-board-manage-cats': '1',
+              title: '管理、编辑或删除标签（按工作区隔离）',
+              onClick: () => openCatManager(workspace || ''),
+            }, '管理标签')),
 
       h('button', {
         type: 'button',
         className: 'wb-btn wb-btn-sm',
         title: '导出当前筛选结果为 Markdown 汇总',
         onClick: () => setExportModal({
-          title: viewMode === 'status' ? `${currentWsLabel || '全部'} · 实时状态汇总` : `${currentWsLabel || '全部'} · 分类与迭代汇总`,
+          title: viewMode === 'status' ? `${currentWsLabel || '全部'} · 实时状态汇总` : `${currentWsLabel || '全部'} · 标签与迭代汇总`,
           groupBy: viewMode === 'status' ? 'status' : 'category',
         }),
       }, '导出 MD'),
@@ -1261,186 +1851,186 @@ export function DualBoardView({
         onClick: () => void reload?.({ fresh: true }),
       }, '↻')),
 
-    // Filter bar (2 compact rows: Workspace Tabs + Saved Presets | Category Pills + Filters)
-    h('div', { className: 'bd-filterbar bd-filterbar-multi' },
-      // Row 1: Project quick-switch tabs + cross-workspace alert + saved view presets
-      h('div', { className: 'bd-filter-row' },
-        h('div', { className: 'bd-ws-tabs', role: 'tablist', 'aria-label': '工作区快速切换' },
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': !workspace,
-            className: `bd-ws-tab ${!workspace ? 'active' : ''}`,
-            'data-board-ws-tab': 'all',
-            onClick: () => { setWorkspace(''); },
-          },
-          '全部',
-          h('span', { className: 'bd-tab-cnt' }, String(workspaceTabStats.allCount))),
-          workspaceTabStats.list.slice(0, MAX_INLINE_WORKSPACE_TABS).map(ws => {
-            const active = normWsKey(workspace) === normWsKey(ws.path);
-            return h('button', {
-              key: ws.path,
-              type: 'button',
-              role: 'tab',
-              'aria-selected': active,
-              className: `bd-ws-tab ${active ? 'active' : ''}`,
-              'data-board-ws-tab': ws.path,
-              title: ws.path,
-              onClick: () => {
-                setWorkspace(ws.path);
-                onWorkspaceChange?.(ws.path);
-              },
+    // Compact single-row filter bar (searchable dropdowns + toggles + view presets)
+    h('div', { className: 'bd-filterbar bd-filterbar-compact' },
+      h('div', { className: 'bd-filter-dropdowns', role: 'group', 'aria-label': '看板筛选条件' },
+        h(StudioSelect, {
+          ariaLabel: '按工作区筛选',
+          searchable: true,
+          searchPlaceholder: '搜索工作区名称…',
+          value: workspace,
+          placeholder: `全部工作区 (${workspaceTabStats.allCount})`,
+          options: [
+            {
+              value: '',
+              label: `全部工作区 (${workspaceTabStats.allCount})`,
+              searchText: 'all 全部',
             },
-            ws.attention > 0
-              ? h('span', { className: 'bd-tab-dot warn', title: `${ws.attention} 个待处理` })
-              : ws.running > 0
-                ? h('span', { className: 'bd-tab-dot run', title: `${ws.running} 个运行中` })
-                : null,
-            h('span', { className: 'bd-tab-name' }, ws.name),
-            h('span', { className: 'bd-tab-cnt' }, String(ws.count)));
-          }),
-          workspaceTabStats.list.length > MAX_INLINE_WORKSPACE_TABS ? h(StudioSelect, {
-            ariaLabel: '更多工作区',
-            value: workspaceTabStats.list.slice(0, MAX_INLINE_WORKSPACE_TABS).some(w => normWsKey(w.path) === normWsKey(workspace)) ? '' : workspace,
-            placeholder: `更多 (${workspaceTabStats.list.length - MAX_INLINE_WORKSPACE_TABS})`,
-            options: workspaceTabStats.list.slice(MAX_INLINE_WORKSPACE_TABS).map(w => ({ value: w.path, label: `${w.name} (${w.count})`, sub: w.path })),
-            onChange: val => { setWorkspace(val); if (val) onWorkspaceChange?.(val); },
-          }) : null),
-
+            ...workspaceTabStats.list.map(ws => ({
+              value: ws.path,
+              label: `${ws.name} (${ws.count})`,
+              sub: ws.path,
+              dotColor: ws.attention > 0 ? '#f59e0b' : ws.running > 0 ? '#6366f1' : undefined,
+              badge: ws.attention > 0 ? `${ws.attention}待处理` : ws.running > 0 ? `${ws.running}运行` : undefined,
+              searchText: `${ws.name} ${ws.path}`,
+            })),
+          ],
+          onChange: val => {
+            setWorkspace(val);
+            if (val) onWorkspaceChange?.(val);
+          },
+        }),
+        h(StudioSelect, {
+          ariaLabel: '按标签筛选',
+          searchable: true,
+          searchPlaceholder: '搜索标签名称…',
+          value: categoryFilter,
+          placeholder: `全部标签 (${categoryPillCounts.total})`,
+          options: [
+            {
+              value: '',
+              label: `全部标签 (${categoryPillCounts.total})`,
+              searchText: 'all 全部',
+            },
+            ...categories.map(c => ({
+              value: c.id,
+              label: !workspace && c.scopeLabel ? `${c.name} (${c.scopeLabel})` : c.name,
+              dotColor: c.color,
+              badge: (categoryPillCounts.map.get(c.id) || 0) > 0 ? String(categoryPillCounts.map.get(c.id)) : undefined,
+              searchText: `${c.name} ${c.scopeLabel || ''}`,
+            })),
+            {
+              value: UNCATEGORIZED_ID,
+              label: `未打标签 (${categoryPillCounts.uncat})`,
+              dotColor: UNCATEGORIZED_META.color,
+              searchText: '未打标签 未分类 uncategorized',
+            },
+          ],
+          onChange: setCategoryFilter,
+          footerAction: {
+            label: '⚙ 管理 / 删除标签',
+            onClick: () => openCatManager(workspace || ''),
+          },
+        }),
+        scopeRepoNames.length > 0 ? h(StudioSelect, {
+          ariaLabel: '按仓库筛选',
+          searchable: true,
+          searchPlaceholder: '搜索仓库名称…',
+          value: repoFilter,
+          placeholder: `全部仓库 (${repoPillCounts.total})`,
+          options: [
+            {
+              value: '',
+              label: `全部仓库 (${repoPillCounts.total})`,
+              searchText: 'all 全部',
+            },
+            ...scopeRepoNames.map(repoName => ({
+              value: repoName,
+              label: repoName,
+              dotColor: '#0ea5e9',
+              badge: (repoPillCounts.map.get(repoName) || 0) > 0 ? String(repoPillCounts.map.get(repoName)) : undefined,
+              searchText: repoName,
+            })),
+            {
+              value: UNASSIGNED_REPO_ID,
+              label: `${UNASSIGNED_REPO_LABEL} (${repoPillCounts.unassigned})`,
+              dotColor: '#94a3b8',
+              searchText: `${UNASSIGNED_REPO_LABEL} none`,
+            },
+          ],
+          onChange: setRepoFilter,
+        }) : null,
+        h(StudioSelect, {
+          ariaLabel: '按时间范围筛选',
+          value: timeRange,
+          placeholder: '全部时间',
+          options: [
+            { value: 'all', label: '全部时间' },
+            { value: 'today', label: '今天 (24h)' },
+            { value: '7d', label: '近 7 天' },
+            { value: '30d', label: '近 30 天' },
+          ],
+          onChange: setTimeRange,
+        }),
+        h('button', {
+          type: 'button',
+          className: `bd-chip-toggle ${onlyActive ? 'active' : ''}`,
+          onClick: () => setOnlyActive(v => !v),
+        }, `运行/待处理 ${counts.running + counts.attention}`),
+        h('button', {
+          type: 'button',
+          className: `bd-chip-toggle ${showArchived ? 'active' : ''}`,
+          onClick: () => setShowArchived(v => !v),
+        }, `含已归档 (${counts.archived})`),
         workspace && workspaceTabStats.otherActive > 0 ? h('button', {
           type: 'button',
           className: `bd-other-alert ${workspaceTabStats.otherAttention > 0 ? 'warn' : 'run'}`,
           'data-board-other-alert': '1',
           title: '其他工作区有活跃对话，点击查看全局',
           onClick: () => applyViewPreset({ mode: 'status', workspace: '', category: '', onlyActive: true, showArchived: false }),
-        }, `其他项目 ${workspaceTabStats.otherActive} 项${workspaceTabStats.otherAttention > 0 ? '待处理' : '运行中'} · 查看`) : null,
+        }, `其他项目 ${workspaceTabStats.otherActive} 项`) : null,
+        hasFilters ? h('button', { type: 'button', className: 'wb-link-btn', onClick: clearFilters }, '重置') : null),
 
-        h('span', { className: 'st-spacer' }),
+      h('span', { className: 'st-spacer' }),
 
-        // Presets & saved views
-        h('div', { className: 'bd-presets', 'aria-label': '常用视图预设' },
-          h('button', {
-            type: 'button',
-            className: `bd-preset-pill ${activePresetMatch('global-watch') ? 'active' : ''}`,
-            title: '全部工作区 + 仅运行/待处理',
-            onClick: () => applyViewPreset({ mode: 'status', workspace: '', category: '', timeRange: 'all', onlyActive: true, showArchived: false }),
-          }, '全局盯盘'),
-          h('button', {
-            type: 'button',
-            className: `bd-preset-pill ${activePresetMatch('recent-7d') ? 'active' : ''}`,
-            title: '按分类查看近 7 天活跃对话',
-            onClick: () => applyViewPreset({ mode: 'category', workspace, category: '', timeRange: '7d', onlyActive: false, showArchived: false }),
-          }, '近 7 天'),
-          savedViews.map(sv => {
-            const isMatch = viewMode === sv.mode
-              && normWsKey(workspace) === normWsKey(sv.workspace)
-              && categoryFilter === (sv.category || '')
-              && timeRange === (sv.timeRange || 'all')
-              && Boolean(showArchived) === Boolean(sv.showArchived)
-              && Boolean(onlyActive) === Boolean(sv.onlyActive);
-            return h('span', { key: sv.id, className: `bd-saved-pill ${isMatch ? 'active' : ''}` },
-              h('button', {
-                type: 'button',
-                className: 'bd-saved-apply',
-                'data-board-saved-view': sv.id,
-                onClick: () => applyViewPreset(sv),
-              }, sv.name),
-              h('button', {
-                type: 'button',
-                className: 'bd-saved-del',
-                title: `删除视图「${sv.name}」`,
-                onClick: e => { e.stopPropagation(); removeSavedView(sv.id); },
-              }, '×'));
-          }),
-          savingView ? h('span', { className: 'bd-save-view-inline' },
-            h('input', {
-              className: 'wb-input',
-              autoFocus: true,
-              placeholder: '视图名',
-              'aria-label': '保存视图名称',
-              value: saveViewName,
-              onChange: e => setSaveViewName(e.target.value),
-              onKeyDown: e => {
-                if (e.key === 'Escape') { setSavingView(false); setSaveViewName(''); }
-                if (e.key === 'Enter' && !e.nativeEvent?.isComposing) commitSaveView();
-              },
-            }),
-            h('button', { type: 'button', className: 'wb-btn wb-btn-primary wb-btn-sm', disabled: !saveViewName.trim(), onClick: commitSaveView }, '存'),
-            h('button', { type: 'button', className: 'wb-btn wb-btn-sm', onClick: () => { setSavingView(false); setSaveViewName(''); } }, '×'))
-            : h('button', {
-                type: 'button',
-                className: 'bd-preset-pill add',
-                'data-board-save-view': '1',
-                title: '保存当前筛选条件为常用视图',
-                onClick: () => setSavingView(true),
-              }, '+ 存视图'))),
-
-      // Row 2: Category quick pills + compact toggles + result count
-      h('div', { className: 'bd-filter-row' },
-        h('div', { className: 'bd-cat-pills', role: 'group', 'aria-label': '分类快速筛选' },
-          h('button', {
-            type: 'button',
-            className: `bd-chip-toggle ${!categoryFilter ? 'active' : ''}`,
-            onClick: () => setCategoryFilter(''),
-          }, `全部分类 ${categoryPillCounts.total}`),
-          categories.map(c => {
-            const cnt = categoryPillCounts.map.get(c.id) || 0;
-            const active = categoryFilter === c.id;
-            return h('button', {
-              key: c.id,
+      h('div', { className: 'bd-presets', 'aria-label': '常用视图预设' },
+        h('button', {
+          type: 'button',
+          className: `bd-preset-pill ${activePresetMatch('global-watch') ? 'active' : ''}`,
+          title: '全部工作区 + 仅运行/待处理',
+          onClick: () => applyViewPreset({ mode: 'status', workspace: '', category: '', timeRange: 'all', onlyActive: true, showArchived: false }),
+        }, '全局盯盘'),
+        h('button', {
+          type: 'button',
+          className: `bd-preset-pill ${activePresetMatch('recent-7d') ? 'active' : ''}`,
+          title: '按分类查看近 7 天活跃对话',
+          onClick: () => applyViewPreset({ mode: 'category', workspace, category: '', timeRange: '7d', onlyActive: false, showArchived: false }),
+        }, '近 7 天'),
+        savedViews.map(sv => {
+          const isMatch = viewMode === sv.mode
+            && normWsKey(workspace) === normWsKey(sv.workspace)
+            && categoryFilter === (sv.category || '')
+            && repoFilter === (sv.repo || '')
+            && timeRange === (sv.timeRange || 'all')
+            && Boolean(showArchived) === Boolean(sv.showArchived)
+            && Boolean(onlyActive) === Boolean(sv.onlyActive);
+          return h('span', { key: sv.id, className: `bd-saved-pill ${isMatch ? 'active' : ''}` },
+            h('button', {
               type: 'button',
-              className: `bd-chip-toggle ${active ? 'active' : ''}`,
-              'data-board-cat-pill': c.id,
-              style: active ? { borderColor: hexToRgba(c.color, 0.5), background: hexToRgba(c.color, 0.14), color: c.color } : undefined,
-              onClick: () => {
-                setCategoryFilter(prev => prev === c.id ? '' : c.id);
-              },
+              className: 'bd-saved-apply',
+              'data-board-saved-view': sv.id,
+              onClick: () => applyViewPreset(sv),
+            }, sv.name),
+            h('button', {
+              type: 'button',
+              className: 'bd-saved-del',
+              title: `删除视图「${sv.name}」`,
+              onClick: e => { e.stopPropagation(); removeSavedView(sv.id); },
+            }, '×'));
+        }),
+        savingView ? h('span', { className: 'bd-save-view-inline' },
+          h('input', {
+            className: 'wb-input',
+            autoFocus: true,
+            placeholder: '视图名',
+            'aria-label': '保存视图名称',
+            value: saveViewName,
+            onChange: e => setSaveViewName(e.target.value),
+            onKeyDown: e => {
+              if (e.key === 'Escape') { setSavingView(false); setSaveViewName(''); }
+              if (e.key === 'Enter' && !e.nativeEvent?.isComposing) commitSaveView();
             },
-            h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
-            !workspace && c.scopeLabel ? `${c.name} (${c.scopeLabel})` : c.name,
-            cnt > 0 ? h('span', { className: 'bd-tab-cnt' }, String(cnt)) : null);
           }),
-          h('button', {
-            type: 'button',
-            className: `bd-chip-toggle ${categoryFilter === UNCATEGORIZED_ID ? 'active' : ''}`,
-            onClick: () => setCategoryFilter(prev => prev === UNCATEGORIZED_ID ? '' : UNCATEGORIZED_ID),
-          },
-          h('span', { className: 'bd-cat-dot', style: { background: UNCATEGORIZED_META.color } }),
-          `未分类 ${categoryPillCounts.uncat}`)),
-
-        h('span', { className: 'st-spacer' }),
-
-        h('div', { className: 'bd-filter-controls' },
-          h(StudioSelect, {
-            ariaLabel: '按时间范围筛选',
-            value: timeRange,
-            placeholder: '全部时间',
-            options: [
-              { value: 'all', label: '全部时间' },
-              { value: 'today', label: '今天 (24h)' },
-              { value: '7d', label: '近 7 天' },
-              { value: '30d', label: '近 30 天' },
-            ],
-            onChange: setTimeRange,
-          }),
-          h('button', {
-            type: 'button',
-            className: `bd-chip-toggle ${onlyActive ? 'active' : ''}`,
-            onClick: () => setOnlyActive(v => !v),
-          }, `运行/待处理 ${counts.running + counts.attention}`),
-          h('button', {
-            type: 'button',
-            className: `bd-chip-toggle ${showArchived ? 'active' : ''}`,
-            onClick: () => setShowArchived(v => !v),
-          }, `含已归档 (${counts.archived})`),
-          isWsCustomized ? h('button', {
-            type: 'button',
-            className: 'wb-link-btn',
-            title: '清除该工作区的专属分类配置，重新继承默认模板',
-            onClick: () => void runCategory('reset', '', {}, workspace),
-          }, '恢复默认') : null,
-          hasFilters ? h('button', { type: 'button', className: 'wb-link-btn', onClick: clearFilters }, '重置') : null,
-          h('span', { className: 'bd-result-count' }, `${filteredThreads.length}/${totalScopeCount}`)))),
+          h('button', { type: 'button', className: 'wb-btn wb-btn-primary wb-btn-sm', disabled: !saveViewName.trim(), onClick: commitSaveView }, '存'),
+          h('button', { type: 'button', className: 'wb-btn wb-btn-sm', onClick: () => { setSavingView(false); setSaveViewName(''); } }, '×'))
+          : h('button', {
+              type: 'button',
+              className: 'bd-preset-pill add',
+              'data-board-save-view': '1',
+              title: '保存当前筛选条件为常用视图',
+              onClick: () => setSavingView(true),
+            }, '+ 存视图'),
+        h('span', { className: 'bd-result-count' }, `${filteredThreads.length}/${totalScopeCount}`))),
 
     error ? h('div', { className: 'bd-alert err', role: 'alert' }, error) : null,
     notice ? h('div', { className: 'bd-alert ok', role: 'status' }, notice) : null,
@@ -1465,7 +2055,7 @@ export function DualBoardView({
           type: 'button',
           className: `bd-chip-toggle ${exportModal.groupBy === 'category' ? 'active' : ''}`,
           onClick: () => setExportModal(m => ({ ...m, groupBy: 'category' })),
-        }, '按分类分组'),
+        }, '按标签分组'),
         h('button', {
           type: 'button',
           className: `bd-chip-toggle ${exportModal.groupBy === 'status' ? 'active' : ''}`,
@@ -1475,5 +2065,243 @@ export function DualBoardView({
       h('div', { className: 'wb-dialog-actions' },
         h('button', { type: 'button', className: 'wb-btn', onClick: () => setExportModal(null) }, '关闭'),
         h('button', { type: 'button', className: 'wb-btn', onClick: () => void saveExportFile() }, '保存 .md 文件'),
-        h('button', { type: 'button', className: 'wb-btn wb-btn-primary', onClick: () => void copyExport() }, copied ? '已复制 ✓' : '复制 Markdown')))) : null);
+        h('button', { type: 'button', className: 'wb-btn wb-btn-primary', onClick: () => void copyExport() }, copied ? '已复制 ✓' : '复制 Markdown')))) : null,
+
+    catManagerOpen ? h('div', {
+      className: 'wb-modal-overlay',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': '管理标签',
+      'data-cat-manager-modal': '1',
+      onClick: () => setCatManagerOpen(false),
+    },
+    h('div', { className: 'wb-dialog bd-cat-mgr-dialog', onClick: e => e.stopPropagation() },
+      h('div', { className: 'wb-dialog-head' },
+        h('strong', null, '管理标签'),
+        h('span', null, '支持按工作区独立添加、改名、改色、排序与删除；一条对话可同时拥有多个标签。')),
+
+      // Scope switcher
+      h('div', { className: 'bd-cat-mgr-scopes', role: 'tablist', 'aria-label': '标签作用域' },
+        h('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': !catManagerScope,
+          className: `bd-ws-tab ${!catManagerScope ? 'active' : ''}`,
+          'data-cat-mgr-scope': 'default',
+          onClick: () => {
+            setCatManagerScope('');
+            setMgrNewColor(pickNextColor(getCategories(data?.store || {}, '')));
+            setMgrRowColorId('');
+            setConfirmDeleteCatId('');
+          },
+        }, '默认模板'),
+        workspaces.map(w => {
+          const isActive = normWsKey(catManagerScope) === normWsKey(w.path);
+          const custom = hasWorkspaceCategories(data?.store, w.path);
+          return h('button', {
+            key: w.path,
+            type: 'button',
+            role: 'tab',
+            'aria-selected': isActive,
+            className: `bd-ws-tab ${isActive ? 'active' : ''}`,
+            'data-cat-mgr-scope': w.path,
+            onClick: () => {
+              setCatManagerScope(w.path);
+              setMgrNewColor(pickNextColor(getCategories(data?.store || {}, w.path)));
+              setMgrRowColorId('');
+              setConfirmDeleteCatId('');
+            },
+          },
+          w.name || w.path,
+          custom ? h('span', { className: 'bd-tab-dot run', title: '已自定义独立标签' }) : null);
+        })),
+
+      h('div', { className: 'bd-cat-mgr-hint' },
+        catManagerScope
+          ? (managerIsCustomized
+              ? `当前为「${shortWorkspaceName(catManagerScope, data?.store?.projects)}」独立标签（修改或删除不影响其他工作区）`
+              : `当前「${shortWorkspaceName(catManagerScope, data?.store?.projects)}」正在继承默认模板（添加或删除后将自动独立保存）`)
+          : '当前为默认模板（作用于尚未自定义的工作区；已自定义的工作区请切换上方工作区标签管理）'),
+
+      // Add bar with live preview + preset color palette + custom color picker
+      h('div', { className: 'bd-cat-mgr-add-panel' },
+        h('div', { className: 'bd-cat-mgr-add' },
+          h('span', {
+            className: 'bd-cat-pill static',
+            'data-cat-mgr-preview': '1',
+            style: {
+              background: hexToRgba(mgrNewColor, 0.14),
+              color: normalizeHex(mgrNewColor),
+              borderColor: hexToRgba(mgrNewColor, 0.34),
+              flexShrink: 0,
+            },
+          },
+          h('span', { className: 'bd-cat-dot', style: { background: normalizeHex(mgrNewColor) } }),
+          mgrNewName.trim() || '预览'),
+          h('input', {
+            className: 'wb-input',
+            style: { flex: 1, minWidth: 0 },
+            placeholder: '输入新标签名称，下方选择颜色…',
+            'aria-label': '管理弹窗新标签名称',
+            value: mgrNewName,
+            onChange: e => setMgrNewName(e.target.value),
+            onKeyDown: e => {
+              if (e.key === 'Enter' && !e.nativeEvent?.isComposing && mgrNewName.trim()) {
+                void runCategory('add', '', { name: mgrNewName.trim(), color: normalizeHex(mgrNewColor) }, catManagerScope);
+              }
+            },
+          }),
+          h('button', {
+            type: 'button',
+            className: 'wb-btn wb-btn-primary wb-btn-sm',
+            'data-cat-mgr-add-btn': '1',
+            disabled: busy || !mgrNewName.trim(),
+            onClick: () => void runCategory('add', '', { name: mgrNewName.trim(), color: normalizeHex(mgrNewColor) }, catManagerScope),
+          }, '添加标签')),
+        h('div', { className: 'bd-mgr-palette-row' },
+          h('span', { className: 'bd-mgr-palette-lbl' }, '颜色'),
+          h(LabelColorSwatchRow, {
+            value: mgrNewColor,
+            usedMap: managerUsedColorMap,
+            existingCats: managerCats,
+            disabled: busy,
+            onChange: hex => setMgrNewColor(hex),
+          }))),
+
+      // Category list
+      h('div', { className: 'bd-cat-mgr-list' },
+        managerCats.length === 0
+          ? h('div', { className: 'bd-col-empty' }, '当前作用域暂无自定义标签，所有对话都会显示在「未打标签」中。')
+          : managerCats.map((cat, idx) => {
+              const draftKey = `${catManagerScope || '__global__'}::${cat.id}`;
+              const useCnt = managerUsageCounts.get(cat.id) || 0;
+              const confirming = confirmDeleteCatId === cat.id;
+              return h('div', { key: cat.id, className: 'bd-cat-mgr-row', 'data-cat-mgr-row': cat.id },
+                h('div', { className: 'bd-mgr-row-color-wrap' },
+                  h('button', {
+                    type: 'button',
+                    className: 'bd-inline-color-btn row',
+                    disabled: busy,
+                    title: `点击修改颜色（当前 ${normalizeHex(cat.color)}）`,
+                    'aria-label': `修改标签 ${cat.name} 颜色`,
+                    onClick: e => {
+                      if (mgrRowColorId === cat.id) {
+                        setMgrRowColorId('');
+                        setMgrRowColorPos(null);
+                        return;
+                      }
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const estHeight = 128;
+                      const openUp = window.innerHeight - rect.bottom < estHeight + 16 && rect.top > estHeight;
+                      setMgrRowColorPos({
+                        top: openUp ? Math.max(8, rect.top - estHeight - 6) : Math.min(window.innerHeight - estHeight - 8, rect.bottom + 6),
+                        left: Math.min(window.innerWidth - 340, Math.max(8, rect.left)),
+                      });
+                      setMgrRowColorId(cat.id);
+                    },
+                  },
+                  h('span', { className: 'bd-cat-dot', style: { background: normalizeHex(cat.color), width: '12px', height: '12px' } }))),
+                h('input', {
+                  className: 'wb-input bd-mgr-name-input',
+                  'aria-label': `编辑标签 ${cat.name}`,
+                  value: catDrafts[draftKey] ?? cat.name,
+                  disabled: busy,
+                  onChange: e => setCatDrafts(prev => ({ ...prev, [draftKey]: e.target.value })),
+                  onBlur: () => {
+                    const clean = (catDrafts[draftKey] ?? cat.name).trim();
+                    if (clean && clean !== cat.name) {
+                      void runCategory('rename', cat.id, { name: clean }, catManagerScope).then(() => {
+                        setCatDrafts(prev => { const next = { ...prev }; delete next[draftKey]; return next; });
+                      });
+                    }
+                  },
+                  onKeyDown: e => {
+                    if (e.key === 'Enter' && !e.nativeEvent?.isComposing) e.currentTarget.blur();
+                  },
+                }),
+                h('span', { className: 'bd-mgr-count', title: `当前作用域有 ${useCnt} 个对话使用该标签` }, `${useCnt} 对话`),
+                h('button', {
+                  type: 'button',
+                  className: 'wb-icon-btn',
+                  title: '上移',
+                  disabled: busy || idx === 0,
+                  onClick: () => void runCategory('move', cat.id, { direction: 'up' }, catManagerScope),
+                }, '↑'),
+                h('button', {
+                  type: 'button',
+                  className: 'wb-icon-btn',
+                  title: '下移',
+                  disabled: busy || idx === managerCats.length - 1,
+                  onClick: () => void runCategory('move', cat.id, { direction: 'down' }, catManagerScope),
+                }, '↓'),
+                confirming
+                  ? h('div', { className: 'bd-mgr-confirm' },
+                      h('button', {
+                        type: 'button',
+                        className: 'wb-btn wb-btn-sm bd-btn-danger',
+                        'data-cat-mgr-confirm-del': cat.id,
+                        disabled: busy,
+                        onClick: () => void runCategory('remove', cat.id, {}, catManagerScope),
+                      }, '确认删除'),
+                      h('button', {
+                        type: 'button',
+                        className: 'wb-btn wb-btn-sm',
+                        onClick: () => setConfirmDeleteCatId(''),
+                      }, '取消'))
+                  : h('button', {
+                      type: 'button',
+                      className: 'wb-btn wb-btn-sm bd-btn-danger-ghost',
+                      'data-cat-mgr-del': cat.id,
+                      disabled: busy,
+                      onClick: () => {
+                        if (useCnt > 0) setConfirmDeleteCatId(cat.id);
+                        else void runCategory('remove', cat.id, {}, catManagerScope);
+                      },
+                    }, '删除'));
+            })),
+
+      error ? h('div', { className: 'bd-alert err', style: { margin: 0 }, role: 'alert' }, error) : null,
+
+      h('div', { className: 'wb-dialog-actions', style: { justifyContent: 'space-between', gap: '8px' } },
+        h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          managerDupUpdates.length > 0
+            ? h('button', {
+                type: 'button',
+                className: 'wb-btn wb-btn-sm',
+                'data-cat-mgr-dedupe-btn': '1',
+                disabled: busy,
+                title: `检测到 ${managerDupUpdates.length} 个重复颜色的标签，点击自动重新分配高区分度颜色`,
+                onClick: () => void dedupeManagerColors(),
+              }, `一键去重配色 (${managerDupUpdates.length})`)
+            : null,
+          managerIsCustomized
+            ? h('button', {
+                type: 'button',
+                className: 'wb-btn wb-btn-sm',
+                disabled: busy,
+                onClick: () => void runCategory('reset', '', {}, catManagerScope),
+              }, '恢复默认模板')
+            : null),
+        h('button', { type: 'button', className: 'wb-btn wb-btn-primary', onClick: () => { setMgrRowColorId(''); setMgrRowColorPos(null); setCatManagerOpen(false); } }, '完成'))),
+    mgrRowColorId && mgrRowColorPos ? (() => {
+      const targetCat = managerCats.find(c => c.id === mgrRowColorId);
+      if (!targetCat) return null;
+      return h('div', {
+        className: 'bd-color-popover wide fixed',
+        'data-mgr-row-color-pop': targetCat.id,
+        style: { top: `${mgrRowColorPos.top}px`, left: `${mgrRowColorPos.left}px` },
+        onClick: e => e.stopPropagation(),
+      },
+      h(LabelColorSwatchRow, {
+        value: targetCat.color,
+        usedMap: buildUsedColorMap(managerCats, targetCat.id),
+        existingCats: managerCats.filter(c => c.id !== targetCat.id),
+        disabled: busy,
+        onChange: hex => {
+          setMgrRowColorId('');
+          setMgrRowColorPos(null);
+          void runCategory('recolor', targetCat.id, { color: hex }, catManagerScope);
+        },
+      }));
+    })() : null) : null);
 }

@@ -175,7 +175,20 @@ function renderInline(text, keyPrefix, onOpenFile) {
         const info = parseFileHref(href, linkLabel);
         nodes.push(h(FileRefChip, { key: `${keyPrefix}-f-${idx++}`, info, onOpenFile }));
       } else if (/^https?:\/\//i.test(href)) {
-        nodes.push(h('a', { key: `${keyPrefix}-a-${idx++}`, className: 'wb-md-link', href, target: '_blank', rel: 'noreferrer noopener' }, linkLabel));
+        nodes.push(h('a', {
+          key: `${keyPrefix}-a-${idx++}`,
+          className: 'wb-md-link',
+          href,
+          target: '_blank',
+          rel: 'noreferrer noopener',
+          onClick: (e) => {
+            const openExternal = typeof window !== 'undefined' ? window.workbenchDesktop?.openExternal : null;
+            if (typeof openExternal === 'function') {
+              e.preventDefault();
+              void openExternal(href);
+            }
+          },
+        }, linkLabel));
       } else {
         nodes.push(token);
       }

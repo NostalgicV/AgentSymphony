@@ -12,7 +12,8 @@ import { applyConfigPrefsOverlay, sanitizeConfigPrefs } from '../shared/session-
 import { ContextMerge } from './context-merge.mjs';
 import { mergePrompt } from './merge-prompt.mjs';
 import { labelUnion, inheritedMergeLabels } from './merge-labels.mjs';
-import { DEFAULT_CATEGORIES, UNCATEGORIZED_ID, VALID_MANUAL_BOARD_STATUSES, cleanTags, normalizeCategories, workspaceCategoryKey } from '../shared/board-shared.mjs';
+import { readdirSync } from 'node:fs';
+import { DEFAULT_CATEGORIES, UNCATEGORIZED_ID, UNASSIGNED_REPO_ID, VALID_MANUAL_BOARD_STATUSES, cleanCategoryIds, cleanTags, cleanRepos, normalizeCategories, workspaceCategoryKey } from '../shared/board-shared.mjs';
 import { listWorkspaceFiles, getWorkspaceDiff, revertWorkspaceFile, previewLocalPath } from './workspace-tools.mjs';
 import {
   BUILTIN_PRESETS,
@@ -174,6 +175,41 @@ export class EpochService {
     };
   }
 
+  _scanSubRepos(workspace) {
+    const clean = String(workspace || '').trim();
+    if (!clean) return [];
+    const skip = new Set(['node_modules', 'dist', 'target', 'out', 'outputs', 'build']);
+    const out = [];
+    try {
+      for (const entry of readdirSync(clean, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const name = entry.name;
+        if (name.startsWith('.') || skip.has(name)) continue;
+        const full = join(clean, name);
+        if (existsSync(join(full, '.git'))) {
+          out.push({ name, path: full, source: 'git' });
+        }
+      }
+    } catch { /* ignore unreadable dirs */ }
+    return out.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  }
+
+  _mergeRepoLists(saved, scanned) {
+    const seen = new Set();
+    const out = [];
+    for (const item of [...(saved || []), ...(scanned || [])]) {
+      const name = (typeof item === 'string' ? item : String(item?.name || '')).trim();
+      if (!name || name === UNASSIGNED_REPO_ID || seen.has(name)) continue;
+      seen.add(name);
+      out.push({
+        name,
+        path: typeof item === 'object' && item?.path ? String(item.path) : '',
+        source: typeof item === 'object' && item?.source === 'manual' ? 'manual' : 'git',
+      });
+    }
+    return out.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  }
+
   validateBody(body, pathname = '') {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('操作参数须为对象');
     const maxBytes = pathname === '/chat/send' || pathname === '/session/create'
@@ -212,6 +248,15 @@ export class EpochService {
       return { ok: false, engine, message: '当前引擎暂不支持额度查询' };
     }
     if (method === 'GET' && url.pathname === '/projects') return this.provider.creationProjects(url.searchParams.get('id') || '');
+    if (method === 'GET' && url.pathname === '/workspace/repos') {
+      const cwd = url.searchParams.get('cwd') || '';
+      const wsKey = workspaceCategoryKey(cwd);
+      if (!wsKey) return { workspace: cwd, repos: [], candidates: [], scannedCount: 0 };
+      const saved = this.storage.read().workspaceRepos?.[wsKey];
+      const repos = Array.isArray(saved) ? this._mergeRepoLists(saved, []) : [];
+      const candidates = this._scanSubRepos(cwd);
+      return { workspace: cwd, repos, candidates, scannedCount: candidates.length };
+    }
     if (method === 'GET' && url.pathname === '/workspace/files') {
       return listWorkspaceFiles(
         url.searchParams.get('cwd') || '',
@@ -349,12 +394,18 @@ export class EpochService {
         const next = { ...prev };
         if (typeof body.pinned === 'boolean') next.pinned = body.pinned;
         if (typeof body.archived === 'boolean') next.archived = body.archived;
-        if (body.category !== undefined) {
+        if (body.categories !== undefined) {
+          const cats = cleanCategoryIds(body.categories);
+          delete next.category;
+          if (!cats.length) delete next.categories;
+          else next.categories = cats;
+        } else if (body.category !== undefined) {
           const cat = String(body.category || '').trim();
-          if (!cat || cat === UNCATEGORIZED_ID) delete next.category;
+          delete next.category;
+          if (!cat || cat === UNCATEGORIZED_ID) delete next.categories;
           else {
             safeKey(cat);
-            next.category = cat;
+            next.categories = [cat];
           }
         }
         if (body.boardStatus !== undefined) {
@@ -379,6 +430,11 @@ export class EpochService {
           if (!tags.length) delete next.tags;
           else next.tags = tags;
         }
+        if (body.repos !== undefined) {
+          const repos = cleanRepos(body.repos);
+          if (!repos.length) delete next.repos;
+          else next.repos = repos;
+        }
         const hasAny = Boolean(
           next.pinned
           || next.archived
@@ -386,15 +442,77 @@ export class EpochService {
           || next.deleted
           || next.config
           || next.category
+          || (Array.isArray(next.categories) && next.categories.length)
           || next.boardStatus
           || next.summary
-          || (Array.isArray(next.tags) && next.tags.length),
+          || (Array.isArray(next.tags) && next.tags.length)
+          || (Array.isArray(next.repos) && next.repos.length),
         );
         if (!hasAny) delete store.sessionPrefs[id];
         else store.sessionPrefs[id] = next;
         nextPrefs = store.sessionPrefs;
       });
       return { ok: true, sessionPrefs: nextPrefs };
+    }
+    if (url.pathname === '/workspace/repos') {
+      const action = String(body.action || '').trim();
+      const workspace = String(body.workspace || '').trim();
+      const wsKey = workspaceCategoryKey(workspace);
+      if (!wsKey) throw new Error('必须指定工作区路径 workspace');
+      safeKey(wsKey);
+      const scanned = (action === 'scan' || action === 'add') ? this._scanSubRepos(workspace) : [];
+      const sessionWsMap = new Map();
+      if (action === 'remove') {
+        try {
+          const catalog = await this.provider.list();
+          for (const s of catalog?.sessions || []) {
+            if (s?.id && s?.cwd) sessionWsMap.set(s.id, workspaceCategoryKey(s.cwd));
+          }
+        } catch { /* best-effort */ }
+      }
+      let reposOut = [];
+      let workspaceReposOut = {};
+      await this.storage.update(store => {
+        store.workspaceRepos ||= {};
+        const saved = Array.isArray(store.workspaceRepos[wsKey]) ? store.workspaceRepos[wsKey] : [];
+        let nextList;
+        if (action === 'scan') {
+          nextList = this._mergeRepoLists(saved, scanned);
+        } else if (action === 'add') {
+          const name = String(body.name || '').trim().slice(0, 64);
+          if (!name || name === UNASSIGNED_REPO_ID) throw new Error('仓库/模块名称不能为空');
+          const source = body.source === 'git' ? 'git' : 'manual';
+          nextList = this._mergeRepoLists(saved, [{ name, path: String(body.path || ''), source }]);
+        } else if (action === 'remove') {
+          const name = String(body.name || '').trim();
+          if (!name) throw new Error('缺少要删除的仓库名 name');
+          nextList = saved.filter(item => (typeof item === 'string' ? item : item?.name) !== name);
+          for (const [sid, pref] of Object.entries(store.sessionPrefs || {})) {
+            const sWs = sessionWsMap.get(sid) || workspaceCategoryKey(store.sessions?.[sid]?.project || '');
+            if (sWs !== wsKey || !Array.isArray(pref?.repos)) continue;
+            const kept = pref.repos.filter(r => r !== name);
+            const next = { ...pref };
+            if (kept.length) next.repos = kept;
+            else delete next.repos;
+            const hasAny = Boolean(
+              next.pinned || next.archived || next.title || next.deleted || next.config
+              || next.category
+              || (Array.isArray(next.categories) && next.categories.length)
+              || next.boardStatus || next.summary
+              || (Array.isArray(next.tags) && next.tags.length)
+              || (Array.isArray(next.repos) && next.repos.length),
+            );
+            if (!hasAny) delete store.sessionPrefs[sid];
+            else store.sessionPrefs[sid] = next;
+          }
+        } else {
+          throw new Error('action 只能是 scan / add / remove');
+        }
+        store.workspaceRepos[wsKey] = nextList;
+        reposOut = nextList;
+        workspaceReposOut = store.workspaceRepos;
+      });
+      return { ok: true, workspace, repos: reposOut, workspaceRepos: workspaceReposOut };
     }
     if (url.pathname === '/categories') {
       const action = String(body.action || '').trim();
@@ -483,17 +601,27 @@ export class EpochService {
         } else if (action === 'remove') {
           list.splice(idx, 1);
           for (const [sid, pref] of Object.entries(store.sessionPrefs || {})) {
-            if (pref?.category !== id) continue;
+            const matchesLegacy = pref?.category === id;
+            const matchesArr = Array.isArray(pref?.categories) && pref.categories.includes(id);
+            if (!matchesLegacy && !matchesArr) continue;
             const sWs = sessionWsMap.get(sid) || workspaceCategoryKey(store.sessions?.[sid]?.project || '');
             const matchesScope = wsKey
               ? sWs === wsKey
               : !(sWs && Array.isArray(store.workspaceCategories[sWs]));
             if (!matchesScope) continue;
             const next = { ...pref };
-            delete next.category;
+            if (matchesLegacy) delete next.category;
+            if (matchesArr) {
+              const kept = next.categories.filter(x => x !== id);
+              if (kept.length) next.categories = kept;
+              else delete next.categories;
+            }
             const hasAny = Boolean(
               next.pinned || next.archived || next.title || next.deleted || next.config
-              || next.boardStatus || next.summary || (Array.isArray(next.tags) && next.tags.length),
+              || next.boardStatus || next.summary
+              || (Array.isArray(next.categories) && next.categories.length)
+              || (Array.isArray(next.tags) && next.tags.length)
+              || (Array.isArray(next.repos) && next.repos.length),
             );
             if (!hasAny) delete store.sessionPrefs[sid];
             else store.sessionPrefs[sid] = next;
@@ -1019,9 +1147,19 @@ export class EpochService {
         store.sessionPrefs ||= {};
         store.sessionPrefs[op.childId] = { ...(store.sessionPrefs[op.childId] || {}), title: op.input.name.trim() };
       }
-      if (op.input.category && typeof op.input.category === 'string' && op.input.category.trim() && op.input.category.trim() !== UNCATEGORIZED_ID) {
+      const initCats = op.input.categories !== undefined
+        ? cleanCategoryIds(op.input.categories)
+        : (op.input.category && typeof op.input.category === 'string' && op.input.category.trim() && op.input.category.trim() !== UNCATEGORIZED_ID
+            ? [op.input.category.trim()]
+            : []);
+      if (initCats.length) {
         store.sessionPrefs ||= {};
-        store.sessionPrefs[op.childId] = { ...(store.sessionPrefs[op.childId] || {}), category: op.input.category.trim() };
+        store.sessionPrefs[op.childId] = { ...(store.sessionPrefs[op.childId] || {}), categories: initCats };
+      }
+      const initRepos = cleanRepos(op.input.repos);
+      if (initRepos.length) {
+        store.sessionPrefs ||= {};
+        store.sessionPrefs[op.childId] = { ...(store.sessionPrefs[op.childId] || {}), repos: initRepos };
       }
       const initialCfg = sanitizeConfigPrefs(this.provider.agy?.getDesiredConfig?.(op.childId));
       if (initialCfg) {

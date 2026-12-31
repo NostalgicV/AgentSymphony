@@ -260,8 +260,74 @@ fn is_full_auto_mode(mode: &str) -> bool {
     )
 }
 
+fn is_workbench_mcp_server(server_name: &str) -> bool {
+    let srv = server_name.trim();
+    srv == "dev_epoch_workbench" || srv.starts_with("dev_epoch_workbench_")
+}
+
+fn is_builtin_merge_mcp_server(server_name: &str) -> bool {
+    let srv = server_name.trim();
+    !is_workbench_mcp_server(srv) && (srv == "dev_epoch" || srv.starts_with("dev_epoch_"))
+}
+
+fn is_workbench_readonly_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim(),
+        "wb_list_sessions"
+            | "wb_get_session_overview"
+            | "wb_list_projects_and_categories"
+            | "wb_list_rules"
+            | "wb_list_orchestration"
+            | "wb_list_operations"
+    )
+}
+
+fn is_workbench_destructive_call(tool_name: &str, raw_input_val: Option<&Value>) -> bool {
+    let t = tool_name.trim();
+    if matches!(
+        t,
+        "wb_delete_session" | "wb_delete_rule" | "wb_delete_agent" | "wb_delete_orchestrator"
+    ) {
+        return true;
+    }
+    if t == "wb_manage_category" {
+        let action = raw_input_val
+            .and_then(|v| {
+                v.get("action")
+                    .or_else(|| v.get("Arguments").and_then(|a| a.get("action")))
+                    .or_else(|| v.get("arguments").and_then(|a| a.get("action")))
+            })
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        return action.eq_ignore_ascii_case("remove");
+    }
+    false
+}
+
+fn should_auto_approve_workbench_mcp(
+    wb_mode: &str,
+    tool_name: &str,
+    raw_input_val: Option<&Value>,
+) -> bool {
+    if wb_mode == "off" {
+        return false;
+    }
+    if is_workbench_destructive_call(tool_name, raw_input_val) {
+        return false;
+    }
+    if is_workbench_readonly_tool(tool_name) {
+        return true;
+    }
+    wb_mode == "auto"
+}
+
 fn is_external_mcp_permission_call(server_name: &str, tool_name: &str) -> bool {
-    !server_name.trim().is_empty() && !tool_name.trim().is_empty()
+    let srv = server_name.trim();
+    !srv.is_empty()
+        && !tool_name.trim().is_empty()
+        && !is_workbench_mcp_server(srv)
+        && !is_builtin_merge_mcp_server(srv)
 }
 
 fn resolve_outer_id_from_store(store: &Value, maybe_slot_id: &str) -> String {
@@ -1701,7 +1767,7 @@ impl EpochRuntime {
                     .and_then(|v| v.get("ServerName").or_else(|| v.get("serverName")))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let is_builtin_readonly_mcp = mcp_server_name.starts_with("dev_epoch")
+                let is_builtin_readonly_mcp = is_builtin_merge_mcp_server(mcp_server_name)
                     && matches!(
                         mcp_tool_name,
                         "wait_delegation" | "wait_delegations" | "list_specialists" | "epoch_read" | "update_acceptance_checklist"
@@ -1718,6 +1784,18 @@ impl EpochRuntime {
                             .map(|s| !s.is_empty())
                     })
                     .unwrap_or(false);
+                let auto_approve_wb_mcp = if is_workbench_mcp_server(mcp_server_name) && !is_specialist_session {
+                    let wb_mode = store_snap
+                        .as_ref()
+                        .map(|st| {
+                            let outer = resolve_outer_id_from_store(st, &session_id);
+                            epoch_orch::assembly::resolve_effective_workbench_mcp_mode(st, &outer)
+                        })
+                        .unwrap_or_else(|| "auto".into());
+                    should_auto_approve_workbench_mcp(&wb_mode, mcp_tool_name, raw_input_val)
+                } else {
+                    false
+                };
 
                 let live_mode = self.get_session_mode(&session_id).await;
                 let effective_mode = if !live_mode.is_empty() {
@@ -1757,7 +1835,7 @@ impl EpochRuntime {
                     && (epoch_orch::is_safe_readonly_agy_approval(&kind, cmd_text)
                         || epoch_orch::is_safe_readonly_agy_approval(tool_name_or_kind, cmd_text));
 
-                if is_builtin_readonly_mcp || auto_approve_mcp || safe_specialist_ro {
+                if is_builtin_readonly_mcp || auto_approve_wb_mcp || auto_approve_mcp || safe_specialist_ro {
                     let allow_opt = options
                         .iter()
                         .find(|o| {
@@ -2147,7 +2225,18 @@ impl EpochRuntime {
                 if let Some(co) = update.get("configOptions") {
                     rec.config_options = Some(co.clone());
                     drop(sessions);
-                    self.agy_default_meta.lock().await["configOptions"] = co.clone();
+                    // Only seed global default metadata if empty so one session's live mode (e.g. Auto)
+                    // never overwrites the CLI default shown in Settings / New Chat.
+                    let mut dm = self.agy_default_meta.lock().await;
+                    let has_cfg = dm
+                        .get("configOptions")
+                        .and_then(|v| v.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    if !has_cfg {
+                        dm["configOptions"] = co.clone();
+                    }
+                    drop(dm);
                     self.events.emit(json!({
                         "type": "chat.meta",
                         "sessionId": session_id,
@@ -2253,6 +2342,7 @@ impl EpochRuntime {
         };
         let mut used_names: HashSet<String> = HashSet::new();
         used_names.insert("dev_epoch".into());
+        used_names.insert("dev_epoch_workbench".into());
         for id in external_mcp_ids {
             let Some(srv) = servers_map.get(id) else {
                 continue;
@@ -2329,14 +2419,16 @@ impl EpochRuntime {
         orchestrator_enabled: bool,
         external_mcp_ids: &[String],
         store: &Value,
+        wb_mode: &str,
     ) -> Value {
         let mut servers: Vec<Value> = Vec::new();
         if let Some(mcp_bin) = resolve_epoch_mcp_binary() {
+            let bridge_opt = self.bridge_endpoint.lock().await.clone();
             let mut env = vec![json!({
                 "name": "DEV_EPOCH_WORKBENCH_HOME",
                 "value": self.data_dir.to_string_lossy().to_string()
             })];
-            if let Some((url, token)) = self.bridge_endpoint.lock().await.clone() {
+            if let Some((ref url, ref token)) = bridge_opt {
                 env.push(json!({ "name": "DEV_EPOCH_BRIDGE_URL", "value": url }));
                 env.push(json!({ "name": "DEV_EPOCH_BRIDGE_TOKEN", "value": token }));
                 if !session_tag.is_empty() {
@@ -2352,6 +2444,30 @@ impl EpochRuntime {
                 "args": ["merge"],
                 "env": env
             }));
+
+            // Mount built-in workbench self-management MCP (`dev_epoch_workbench`) for primary sessions only
+            if wb_mode != "off" {
+                if let Some((url, token)) = bridge_opt {
+                    let mut wb_env = vec![
+                        json!({
+                            "name": "DEV_EPOCH_WORKBENCH_HOME",
+                            "value": self.data_dir.to_string_lossy().to_string()
+                        }),
+                        json!({ "name": "DEV_EPOCH_BRIDGE_URL", "value": url }),
+                        json!({ "name": "DEV_EPOCH_BRIDGE_TOKEN", "value": token }),
+                        json!({ "name": "DEV_EPOCH_WB_MODE", "value": wb_mode }),
+                    ];
+                    if !session_tag.is_empty() {
+                        wb_env.push(json!({ "name": "DEV_EPOCH_SESSION_TAG", "value": session_tag }));
+                    }
+                    servers.push(json!({
+                        "name": "dev_epoch_workbench",
+                        "command": mcp_bin,
+                        "args": ["workbench"],
+                        "env": wb_env
+                    }));
+                }
+            }
         }
         servers.extend(self.build_external_mcp_entries_acp(external_mcp_ids, store));
         Value::Array(servers)
@@ -2760,10 +2876,15 @@ impl EpochRuntime {
         let orch_on = !is_specialist_child && eff_asm.enabled;
         let ext_mcp_ids = Self::resolve_session_external_mcp_ids(&store, session_id, &outer_id, None);
 
+        let wb_mode = if is_specialist_child {
+            "off".to_string()
+        } else {
+            epoch_orch::assembly::resolve_effective_workbench_mcp_mode(&store, &outer_id)
+        };
         let tag = new_uuid_like();
         self.mcp_tag_to_session.lock().await.insert(tag.clone(), session_id.to_string());
         let mcp_servers = self
-            .build_mcp_servers_payload(&tag, orch_on, &ext_mcp_ids, &store)
+            .build_mcp_servers_payload(&tag, orch_on, &ext_mcp_ids, &store, &wb_mode)
             .await;
 
         // Guard against ACP replaying historical chunks onto our already-hydrated transcript
@@ -2835,14 +2956,20 @@ impl EpochRuntime {
                 .and_then(|v| v.as_array())
                 .map(|a| !a.is_empty())
                 .unwrap_or(false);
-            if let Some(m) = &models {
-                dm["models"] = m.clone();
+            if !had_models {
+                if let Some(m) = &models {
+                    dm["models"] = m.clone();
+                }
             }
-            if let Some(md) = &modes {
-                dm["modes"] = md.clone();
+            if dm.get("modes").is_none() {
+                if let Some(md) = &modes {
+                    dm["modes"] = md.clone();
+                }
             }
-            if let Some(co) = &config_options {
-                dm["configOptions"] = co.clone();
+            if !had_cfg {
+                if let Some(co) = &config_options {
+                    dm["configOptions"] = co.clone();
+                }
             }
             let has_models = dm
                 .get("models")
@@ -3254,9 +3381,20 @@ impl EpochRuntime {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        let init_wb_mode = opts
+            .get("workbenchMcpMode")
+            .and_then(|v| v.as_str())
+            .map(|s| epoch_orch::assembly::normalize_workbench_mcp_mode(Some(s), "auto"))
+            .unwrap_or_else(|| {
+                if opts.get("isSpecialistChild").and_then(|v| v.as_bool()) == Some(true) {
+                    "off".into()
+                } else {
+                    epoch_orch::assembly::resolve_effective_workbench_mcp_mode(&store_snap, "")
+                }
+            });
         let session_tag = new_uuid_like();
         let mcp_servers = self
-            .build_mcp_servers_payload(&session_tag, orch_enabled, &init_mcp_ids, &store_snap)
+            .build_mcp_servers_payload(&session_tag, orch_enabled, &init_mcp_ids, &store_snap, &init_wb_mode)
             .await;
         let res = self
             .agy_request(
@@ -3303,20 +3441,29 @@ impl EpochRuntime {
         );
 
         if !model.is_empty() {
-            let _ = self
+            if let Err(e) = self
                 .set_model(&json!({ "sessionId": sid, "configId": "model", "value": model }))
-                .await;
+                .await
+            {
+                eprintln!("[epoch-create] failed to apply initial model '{model}' on {sid}: {e}");
+            }
         }
         if !reasoning_effort.is_empty() {
-            let _ = self
+            if let Err(e) = self
                 .set_model(&json!({ "sessionId": sid, "configId": "reasoning_effort", "value": reasoning_effort }))
-                .await;
+                .await
+            {
+                eprintln!("[epoch-create] failed to apply initial reasoning_effort '{reasoning_effort}' on {sid}: {e}");
+            }
         }
         let mode_val = opts.get("mode").and_then(|v| v.as_str()).unwrap_or("").trim();
         if !mode_val.is_empty() {
-            let _ = self
+            if let Err(e) = self
                 .set_model(&json!({ "sessionId": sid, "configId": "mode", "value": mode_val }))
-                .await;
+                .await
+            {
+                eprintln!("[epoch-create] failed to apply initial mode '{mode_val}' on {sid}: {e}");
+            }
         }
         if !prompt.trim().is_empty() || !attachments.is_empty() || !resources.is_empty() {
             let _ = self
@@ -3342,9 +3489,13 @@ impl EpochRuntime {
     ) -> Result<String, String> {
         let (_, _, parent_native) = parse_session_key(parent_session_id);
         self.connect_agy().await?;
+        let wb_mode = epoch_orch::assembly::resolve_effective_workbench_mcp_mode(
+            store,
+            &resolve_outer_id_from_store(store, parent_session_id),
+        );
         let session_tag = new_uuid_like();
         let mcp_servers = self
-            .build_mcp_servers_payload(&session_tag, orch_enabled, external_mcp_ids, store)
+            .build_mcp_servers_payload(&session_tag, orch_enabled, external_mcp_ids, store, &wb_mode)
             .await;
         let (parent_cwd, parent_models, parent_modes, parent_cfg, parent_ctx) = {
             let map = self.agy_sessions.lock().await;
@@ -3909,7 +4060,7 @@ impl EpochRuntime {
                     .and_then(|b| b.get("hadOrchestratorHistory"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if eff_assembly.enabled || had_orch_history {
+                if eff_assembly.enabled || had_orch_history || !eff_assembly.mcp_server_ids.is_empty() {
                     let anchor = build_assembly_compact_anchor(&eff_assembly);
                     blocks.push(json!({
                         "type": "resource",
@@ -4291,7 +4442,10 @@ impl EpochRuntime {
         if orch_enabled {
             doc["hadOrchestratorHistory"] = json!(true);
             sys_parts.push(build_assembly_hub_guide(&eff_assembly));
-        } else if !is_specialist && doc.get("hadOrchestratorHistory").and_then(|v| v.as_bool()).unwrap_or(false) {
+        } else if !is_specialist
+            && (doc.get("hadOrchestratorHistory").and_then(|v| v.as_bool()).unwrap_or(false)
+                || !eff_assembly.mcp_server_ids.is_empty())
+        {
             sys_parts.push(build_assembly_compact_anchor(&eff_assembly));
         }
         if sys_parts.is_empty() {
@@ -4447,8 +4601,12 @@ impl EpochRuntime {
         if api_format == "workbuddy" {
             let tag = new_uuid_like();
             let mcp_servers: Vec<Value> = if !is_specialist {
+                let wb_mode = epoch_orch::assembly::resolve_effective_workbench_mcp_mode(
+                    &store,
+                    &resolve_outer_id_from_store(&store, session_id),
+                );
                 self.mcp_tag_to_session.lock().await.insert(tag.clone(), session_id.to_string());
-                self.build_mcp_servers_payload(&tag, orch_enabled, &mcp_server_ids, &store)
+                self.build_mcp_servers_payload(&tag, orch_enabled, &mcp_server_ids, &store, &wb_mode)
                     .await
                     .as_array()
                     .cloned()
@@ -5271,12 +5429,14 @@ impl EpochRuntime {
         orch_enabled: bool,
         external_mcp_ids: &[String],
         store: &Value,
+        wb_mode: &str,
     ) -> Vec<String> {
         let mut args = Vec::new();
         let toml_str = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
 
         // Mount built-in `epoch-mcp merge` so Codex Hub / chat gets specialist delegation & ask_user_question
         if let Some(mcp_bin) = resolve_epoch_mcp_binary() {
+            let bridge_opt = self.bridge_endpoint.lock().await.clone();
             args.push("-c".into());
             args.push(format!("mcp_servers.dev_epoch.command={}", toml_str(&mcp_bin)));
             args.push("-c".into());
@@ -5286,11 +5446,11 @@ impl EpochRuntime {
                 "mcp_servers.dev_epoch.env.DEV_EPOCH_WORKBENCH_HOME={}",
                 toml_str(&self.data_dir.to_string_lossy())
             ));
-            if let Some((url, token)) = self.bridge_endpoint.lock().await.clone() {
+            if let Some((ref url, ref token)) = bridge_opt {
                 args.push("-c".into());
-                args.push(format!("mcp_servers.dev_epoch.env.DEV_EPOCH_BRIDGE_URL={}", toml_str(&url)));
+                args.push(format!("mcp_servers.dev_epoch.env.DEV_EPOCH_BRIDGE_URL={}", toml_str(url)));
                 args.push("-c".into());
-                args.push(format!("mcp_servers.dev_epoch.env.DEV_EPOCH_BRIDGE_TOKEN={}", toml_str(&token)));
+                args.push(format!("mcp_servers.dev_epoch.env.DEV_EPOCH_BRIDGE_TOKEN={}", toml_str(token)));
                 if !session_tag.is_empty() {
                     args.push("-c".into());
                     args.push(format!("mcp_servers.dev_epoch.env.DEV_EPOCH_SESSION_TAG={}", toml_str(session_tag)));
@@ -5300,12 +5460,37 @@ impl EpochRuntime {
                     args.push("mcp_servers.dev_epoch.env.DEV_EPOCH_ORCHESTRATOR=\"1\"".into());
                 }
             }
+
+            if wb_mode != "off" {
+                if let Some((url, token)) = bridge_opt {
+                    args.push("-c".into());
+                    args.push(format!("mcp_servers.dev_epoch_workbench.command={}", toml_str(&mcp_bin)));
+                    args.push("-c".into());
+                    args.push("mcp_servers.dev_epoch_workbench.args=[\"workbench\"]".into());
+                    args.push("-c".into());
+                    args.push(format!(
+                        "mcp_servers.dev_epoch_workbench.env.DEV_EPOCH_WORKBENCH_HOME={}",
+                        toml_str(&self.data_dir.to_string_lossy())
+                    ));
+                    args.push("-c".into());
+                    args.push(format!("mcp_servers.dev_epoch_workbench.env.DEV_EPOCH_BRIDGE_URL={}", toml_str(&url)));
+                    args.push("-c".into());
+                    args.push(format!("mcp_servers.dev_epoch_workbench.env.DEV_EPOCH_BRIDGE_TOKEN={}", toml_str(&token)));
+                    args.push("-c".into());
+                    args.push(format!("mcp_servers.dev_epoch_workbench.env.DEV_EPOCH_WB_MODE={}", toml_str(wb_mode)));
+                    if !session_tag.is_empty() {
+                        args.push("-c".into());
+                        args.push(format!("mcp_servers.dev_epoch_workbench.env.DEV_EPOCH_SESSION_TAG={}", toml_str(session_tag)));
+                    }
+                }
+            }
         }
 
         // Also forward any external MCP servers explicitly attached to a specialist or session assembly
         let servers = store.get("mcpServers").and_then(|v| v.as_object());
         let mut used_codex_keys: HashSet<String> = HashSet::new();
         used_codex_keys.insert("dev_epoch".into());
+        used_codex_keys.insert("dev_epoch_workbench".into());
         for id in external_mcp_ids {
             let Some(srv) = servers.and_then(|m| m.get(id)) else {
                 continue;
@@ -5435,7 +5620,9 @@ impl EpochRuntime {
         }
         doc["appliedAssemblyRev"] = json!(eff_assembly.assembly.revision);
         doc["appliedOrchestratorEnabled"] = json!(orch_enabled);
-        let codex_dev_instructions: Option<String> = if !is_specialist && (orch_enabled || (is_resume && had_orch_history)) {
+        let codex_dev_instructions: Option<String> = if !is_specialist
+            && (orch_enabled || (is_resume && had_orch_history) || !eff_assembly.mcp_server_ids.is_empty())
+        {
             Some(build_assembly_compact_anchor(&eff_assembly))
         } else {
             None
@@ -5479,8 +5666,13 @@ impl EpochRuntime {
         let session_tag = new_uuid_like();
         self.mcp_tag_to_session.lock().await.insert(session_tag.clone(), session_id.to_string());
         let mcp_server_ids = Self::resolve_session_external_mcp_ids(&store, session_id, &outer_id, Some(&doc));
+        let wb_mode = if is_specialist {
+            "off".to_string()
+        } else {
+            epoch_orch::assembly::resolve_effective_workbench_mcp_mode(&store, &outer_id)
+        };
         let mcp_cli_args = self
-            .build_codex_mcp_cli_args(&session_tag, orch_enabled, &mcp_server_ids, &store)
+            .build_codex_mcp_cli_args(&session_tag, orch_enabled, &mcp_server_ids, &store, &wb_mode)
             .await;
 
         let bin = resolve_codex_binary();
@@ -6362,5 +6554,38 @@ mod tests {
         assert!(!is_full_auto_mode(""));
         assert!(is_external_mcp_permission_call("alibabacloud_sls", "sls_resolve_logstores"));
         assert!(!is_external_mcp_permission_call("", "sls_resolve_logstores"));
+        assert!(!is_external_mcp_permission_call("dev_epoch_workbench", "wb_delete_rule"));
+        assert!(!is_external_mcp_permission_call("dev_epoch_workbench_83b45cd6", "wb_get_session_overview"));
+        assert!(!is_external_mcp_permission_call("dev_epoch", "delegate_task"));
+        assert!(!is_external_mcp_permission_call("dev_epoch_ab12cd34", "list_specialists"));
+        assert!(is_workbench_mcp_server("dev_epoch_workbench"));
+        assert!(is_workbench_mcp_server("dev_epoch_workbench_83b45cd6"));
+        assert!(!is_workbench_mcp_server("dev_epoch_ab12cd34"));
+        assert!(is_builtin_merge_mcp_server("dev_epoch"));
+        assert!(is_builtin_merge_mcp_server("dev_epoch_ab12cd34"));
+        assert!(!is_builtin_merge_mcp_server("dev_epoch_workbench_83b45cd6"));
+    }
+
+    #[test]
+    fn workbench_mcp_permission_gates_destructive_and_readonly_properly() {
+        assert!(should_auto_approve_workbench_mcp("readonly", "wb_list_sessions", None));
+        assert!(!should_auto_approve_workbench_mcp("readonly", "wb_update_session_meta", None));
+        assert!(should_auto_approve_workbench_mcp("auto", "wb_update_session_meta", None));
+        assert!(should_auto_approve_workbench_mcp("auto", "wb_upsert_orchestrator", None));
+        assert!(!should_auto_approve_workbench_mcp("auto", "wb_delete_session", None));
+        assert!(!should_auto_approve_workbench_mcp("auto", "wb_delete_rule", None));
+        assert!(!should_auto_approve_workbench_mcp("auto", "wb_delete_agent", None));
+        assert!(!should_auto_approve_workbench_mcp("auto", "wb_delete_orchestrator", None));
+        assert!(should_auto_approve_workbench_mcp(
+            "auto",
+            "wb_manage_category",
+            Some(&json!({ "action": "add" }))
+        ));
+        assert!(!should_auto_approve_workbench_mcp(
+            "auto",
+            "wb_manage_category",
+            Some(&json!({ "action": "remove" }))
+        ));
+        assert!(!should_auto_approve_workbench_mcp("off", "wb_list_sessions", None));
     }
 }

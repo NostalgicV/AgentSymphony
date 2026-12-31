@@ -80,8 +80,23 @@ async function call(method, path, payload) {
     body: method === 'POST' ? JSON.stringify(payload || {}) : undefined,
     ...(path.startsWith('/statuses') ? { signal: AbortSignal.timeout(8000) } : {}),
   });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || '操作失败');
+  const text = await response.text();
+  let result = null;
+  if (text) {
+    try {
+      result = JSON.parse(text);
+    } catch {
+      if (!response.ok) throw new Error(`请求失败（HTTP ${response.status}）：${text.slice(0, 120)}`);
+      throw new Error(`服务端返回了无效 JSON（HTTP ${response.status}）`);
+    }
+  }
+  if (!response.ok) {
+    const hint = (response.status === 404 || response.status === 405)
+      ? '（若刚更新过代码，请完全关闭并重启桌面端）'
+      : '';
+    throw new Error((result && result.error) || `操作失败（HTTP ${response.status}）${hint}`);
+  }
+  if (!result) throw new Error(`服务端返回空响应（HTTP ${response.status}）`);
   return receive(result);
 }
 

@@ -209,6 +209,17 @@ fn build_assembly_history_record(
     }))
 }
 
+fn should_reload_agy_for_assembly_change(
+    prev_enabled: bool,
+    next_enabled: bool,
+    prev_mcps: &[String],
+    next_mcps: &[String],
+) -> bool {
+    let turning_on_orch = !prev_enabled && next_enabled;
+    let mcp_changed = prev_mcps != next_mcps;
+    turning_on_orch || mcp_changed
+}
+
 /// Apply a `SessionAssembly` update onto `outer_id` (Single Source of Truth)
 /// and optionally switch the primary brain (`hub`) atomically in the same request.
 pub async fn apply_session_assembly_core(
@@ -361,11 +372,21 @@ pub async fn apply_session_assembly_core(
         });
     }
 
-    // If the active backend is an idle `agy` session and orchestration or external MCPs changed,
-    // mark it for clean MCP reload on the next `session/load` so tools hot-plug without restart.
+    // Reload an idle `agy` session only when orchestration turns ON (so `dev_epoch` mounts
+    // delegation tools) or when external MCPs actually changed. On `on -> off` with unchanged
+    // MCPs, keep the live session intact: backend hard-gates + per-turn anchor already enforce
+    // solo mode, while forcing a redundant `session/load` can break proxied MCPs like SLS.
     let active_sid = resolve_active_backend_id(&updated_store, &outer_id);
-    let mcp_changed = prev_eff.mcp_server_ids != eff.mcp_server_ids;
-    if active_sid.starts_with("agy:") && (prev_eff.enabled != eff.enabled || mcp_changed) {
+    let wb_mode_changed = prev_eff.assembly.workbench_mcp_mode != eff.assembly.workbench_mcp_mode;
+    if active_sid.starts_with("agy:")
+        && (wb_mode_changed
+            || should_reload_agy_for_assembly_change(
+                prev_eff.enabled,
+                eff.enabled,
+                &prev_eff.mcp_server_ids,
+                &eff.mcp_server_ids,
+            ))
+    {
         state.runtime.invalidate_agy_loaded_for_mcp(&active_sid).await;
     }
 
@@ -570,4 +591,20 @@ pub async fn handle_save_assembly_preset(
         "sessionId": outer_id
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_reload_agy_for_assembly_change;
+
+    #[test]
+    fn skips_redundant_agy_reload_on_orch_to_solo_when_mcps_unchanged() {
+        let same = vec!["mcp-sls".to_string(), "mcp-dms".to_string()];
+        let changed = vec!["mcp-dms".to_string()];
+        assert!(!should_reload_agy_for_assembly_change(true, false, &same, &same));
+        assert!(should_reload_agy_for_assembly_change(false, true, &same, &same));
+        assert!(should_reload_agy_for_assembly_change(false, false, &same, &changed));
+        assert!(should_reload_agy_for_assembly_change(true, false, &same, &changed));
+        assert!(!should_reload_agy_for_assembly_change(true, true, &same, &same));
+    }
 }

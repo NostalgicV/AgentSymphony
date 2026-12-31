@@ -43,6 +43,9 @@ function readCurrentAssembly(conv, binding) {
         allowWrite: typeof raw.policyOverride?.allowWrite === 'boolean' ? raw.policyOverride.allowWrite : null,
       },
       mcpServerIds: Array.isArray(raw.mcpServerIds) ? raw.mcpServerIds.map(String) : fallbackMcps,
+      workbenchMcpMode: raw.workbenchMcpMode === 'off' || raw.workbenchMcpMode === 'readonly' || raw.workbenchMcpMode === 'auto'
+        ? raw.workbenchMcpMode
+        : '',
     };
   }
   const orchId = String(conv?.orchestratorId || binding?.orchestratorId || '').trim();
@@ -57,6 +60,7 @@ function readCurrentAssembly(conv, binding) {
       overrides: {},
       policyOverride: { delegationMode: '', allowWrite: null },
       mcpServerIds: fallbackMcps,
+      workbenchMcpMode: '',
     };
   }
   if (orchId) {
@@ -68,6 +72,7 @@ function readCurrentAssembly(conv, binding) {
       overrides: {},
       policyOverride: { delegationMode: '', allowWrite: null },
       mcpServerIds: fallbackMcps,
+      workbenchMcpMode: '',
     };
   }
   return {
@@ -78,6 +83,7 @@ function readCurrentAssembly(conv, binding) {
     overrides: {},
     policyOverride: { delegationMode: 'hybrid', allowWrite: true },
     mcpServerIds: fallbackMcps,
+    workbenchMcpMode: '',
   };
 }
 
@@ -462,6 +468,7 @@ export function SessionAssemblyControl({
       overrides: asm.mode === 'off' ? {} : cleanOverridesForPayload(asm.overrides),
       policyOverride: asm.mode === 'off' ? {} : policyOverride,
       mcpServerIds: (asm.mcpServerIds || []).filter(id => Boolean(mcpServersMap[id] && mcpServersMap[id].enabled !== false)),
+      workbenchMcpMode: asm.workbenchMcpMode || '',
     };
   };
 
@@ -938,7 +945,20 @@ export function SessionAssemblyControl({
                 style: { marginLeft: 6 },
                 onClick: () => { setOpen(false); onOpenOrchestrator(); },
               }, '去配置 →') : null),
-        h('div', { className: 'wb-asm-mcp-hint' }, '单模型与编排器均可按需直挂；应用后 Gemini 自动热重载，Codex / API 下一轮直接携带。'))),
+        h('div', { className: 'wb-asm-mcp-hint' }, '单模型与编排器均可按需直挂；应用后 Gemini 自动热重载，Codex / API 下一轮直接携带。'),
+        h('div', { className: 'wb-asm-subblock', style: { marginTop: 10, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 } },
+          h('span', { className: 'wb-asm-sec-meta', style: { fontWeight: 500 } }, '工作台管理 MCP（本会话覆写）'),
+          h('select', {
+            className: 'wb-input',
+            style: { width: 'auto', minWidth: 148, padding: '4px 8px', fontSize: 12 },
+            'data-assembly-wb-mcp-mode': '1',
+            value: draftAsm.workbenchMcpMode || '',
+            onChange: e => setDraftAsm(old => ({ ...old, workbenchMcpMode: e.target.value })),
+          },
+          h('option', { value: '' }, '跟随全局设置'),
+          h('option', { value: 'auto' }, '自动整理（可撤销）'),
+          h('option', { value: 'readonly' }, '仅只读查询'),
+          h('option', { value: 'off' }, '本会话关闭'))))),
 
     // Sticky Footer
     h('div', { className: 'wb-asm-foot' },

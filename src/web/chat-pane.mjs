@@ -14,10 +14,12 @@ import {
   setPendingConfigOverride,
   clearPendingConfigOverride,
   applyPendingConfigToConv,
+  normalizeComposerMaxLines,
 } from './composer-drafts.mjs';
 import { applyConfigOptionPatch } from '../shared/session-config.mjs';
 import { shortSessionId } from '../shared/session-id.mjs';
-import { UNCATEGORIZED_ID, UNCATEGORIZED_META, getCategories, resolveCategory, hexToRgba } from '../shared/board-shared.mjs';
+import { UNCATEGORIZED_ID, UNCATEGORIZED_META, cleanCategoryIds, cleanRepos, getCategories, getSessionCategoryIds, resolveCategory, hexToRgba } from '../shared/board-shared.mjs';
+import { useWorkspaceRepos } from './workspace-repos.mjs';
 import { formatConversationMarkdown, sanitizeExportFilename } from '../core/export-markdown.mjs';
 import {
   TRIGGER_META,
@@ -1261,10 +1263,15 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
   const [directAgentId, setDirectAgentId] = React.useState('');
   const [pendingTpl, setPendingTpl] = React.useState(null); // { rule, vars, values, replaceRange }
   const [rulesPopoverOpen, setRulesPopoverOpen] = React.useState(false);
+  const [rulesPopTab, setRulesPopTab] = React.useState('rules'); // 'rules' | 'prompts'
+  const [ruleEditDraft, setRuleEditDraft] = React.useState(null); // { id?, kind, title, trigger, slashCommand, content }
+  const [ruleSaving, setRuleSaving] = React.useState(false);
   const [sharedPopoverOpen, setSharedPopoverOpen] = React.useState(false);
   const [tokensPopoverOpen, setTokensPopoverOpen] = React.useState(false);
   const [catPopoverOpen, setCatPopoverOpen] = React.useState(false);
   const [catSwitching, setCatSwitching] = React.useState(false);
+  const headerConvCwd = conv?.cwd || storeData?.store?.sessions?.[sessionId]?.project || '';
+  const headerWsRepos = useWorkspaceRepos(headerConvCwd, storeData?.store);
   const [quotaPopoverOpen, setQuotaPopoverOpen] = React.useState(false);
   const [quotaTab, setQuotaTab] = React.useState('agy');
   const [quotaByEngine, setQuotaByEngine] = React.useState({});
@@ -1316,6 +1323,50 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
   activeBackendSidRef.current = conv?.activeBackend?.sessionId || sessionId;
   const quotaMenuRef = React.useRef(null);
   const textareaRef = React.useRef(null);
+  const composerMaxLines = normalizeComposerMaxLines(storeData?.store?.settings?.composerMaxLines);
+
+  const syncComposerHeight = React.useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const cs = window.getComputedStyle(el);
+    const fontSize = parseFloat(cs.fontSize) || 14.5;
+    let lineHeight = parseFloat(cs.lineHeight);
+    if (!Number.isFinite(lineHeight) || lineHeight <= 0) {
+      lineHeight = fontSize * 1.6;
+    }
+    const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    const borderY = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    const chrome = padY + borderY;
+    const minHeight = Math.ceil(2 * lineHeight + chrome);
+    const maxHeight = Math.ceil(composerMaxLines * lineHeight + chrome);
+
+    el.style.minHeight = `${minHeight}px`;
+    el.style.maxHeight = `${maxHeight}px`;
+    el.style.height = 'auto';
+    const rawHeight = el.scrollHeight;
+    const nextHeight = Math.min(Math.max(rawHeight, minHeight), maxHeight);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = rawHeight > maxHeight + 1 ? 'auto' : 'hidden';
+  }, [composerMaxLines]);
+
+  React.useLayoutEffect(() => {
+    syncComposerHeight();
+  }, [draft, composerMaxLines, sessionId, loading, syncComposerHeight]);
+
+  React.useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    let lastWidth = Math.round(el.getBoundingClientRect().width);
+    const ro = new ResizeObserver(entries => {
+      const nextWidth = Math.round(entries[0]?.contentRect?.width ?? 0);
+      if (nextWidth > 0 && nextWidth !== lastWidth) {
+        lastWidth = nextWidth;
+        syncComposerHeight();
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [loading, sessionId, syncComposerHeight]);
   const fileInputRef = React.useRef(null);
   const prefTitleRef = React.useRef('');
   prefTitleRef.current = String(storeData?.store?.sessionPrefs?.[sessionId]?.title || '').trim();
@@ -1366,6 +1417,7 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
     setDirectAgentId('');
     setPendingTpl(null);
     setRulesPopoverOpen(false);
+    setRuleEditDraft(null);
     setSharedPopoverOpen(false);
     setTokensPopoverOpen(false);
     setQuotaPopoverOpen(false);
@@ -1408,6 +1460,7 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
       }
       if (rulesPopoverOpen && rulesMenuRef.current && !rulesMenuRef.current.contains(e.target)) {
         setRulesPopoverOpen(false);
+    setRuleEditDraft(null);
       }
       if (sharedPopoverOpen && sharedMenuRef.current && !sharedMenuRef.current.contains(e.target)) {
         setSharedPopoverOpen(false);
@@ -1426,6 +1479,7 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
       if (e.key === 'Escape') {
         setExportMenuOpen(false);
         setRulesPopoverOpen(false);
+    setRuleEditDraft(null);
         setSharedPopoverOpen(false);
         setTokensPopoverOpen(false);
         setCatPopoverOpen(false);
@@ -1987,6 +2041,20 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
       textareaRef.current?.focus();
     }
   };
+
+  // Auto-focus composer when opening a freshly created empty conversation
+  const autoFocusedEmptyRef = React.useRef(false);
+  React.useEffect(() => {
+    autoFocusedEmptyRef.current = false;
+  }, [sessionId]);
+  React.useEffect(() => {
+    if (loading || autoFocusedEmptyRef.current || !conv) return;
+    const isEmpty = !(conv.turns?.length) && !(conv.messages?.length);
+    if (isEmpty) {
+      autoFocusedEmptyRef.current = true;
+      setTimeout(() => textareaRef.current?.focus(), 0);
+    }
+  }, [loading, conv]);
 
   const activeRulesInfo = React.useMemo(() => {
     const projectPath = binding?.project || conv?.cwd || '';
@@ -2790,9 +2858,11 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
           (() => {
             const convCwd = conv?.cwd || storeData?.store?.sessions?.[sessionId]?.project || '';
             const allCats = getCategories(storeData?.store, convCwd);
+            const allCatIds = new Set(allCats.map(c => c.id));
             const pref = storeData?.store?.sessionPrefs?.[sessionId] || {};
-            const curCatId = pref.category || UNCATEGORIZED_ID;
-            const curCat = resolveCategory(allCats, curCatId);
+            const curCatIds = getSessionCategoryIds(pref, allCatIds);
+            const curCatMetas = curCatIds.map(id => resolveCategory(allCats, id)).filter(c => c && c.id !== UNCATEGORIZED_ID);
+            const curCat = curCatMetas[0] || UNCATEGORIZED_META;
             const curBoardStatus = pref.boardStatus || 'auto';
             const applyPref = async patch => {
               if (catSwitching) return;
@@ -2801,17 +2871,20 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
                 await bridge.post('/session/pref', { sessionId, ...patch });
                 await onReloadAll?.();
               } catch (err) {
-                setError(err.message || '更新分类失败');
+                setError(err.message || '更新标签失败');
               } finally {
                 setCatSwitching(false);
               }
             };
+            const headerLabelText = curCatMetas.length > 1
+              ? `${curCat.name} +${curCatMetas.length - 1}`
+              : curCat.name;
             return h('div', { className: 'wb-export-wrap', ref: catMenuRef },
               h('button', {
                 type: 'button',
                 className: 'wb-status-pill wb-cat-header-pill',
                 'data-chat-cat-btn': '1',
-                title: '设置对话分类与看板状态',
+                title: curCatMetas.length ? `标签：${curCatMetas.map(c => c.name).join('、')}（点击多选修改）` : '设置对话标签与看板状态',
                 style: {
                   background: hexToRgba(curCat.color, 0.12),
                   color: curCat.color,
@@ -2820,24 +2893,55 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
                 onClick: () => setCatPopoverOpen(v => !v),
               },
               h('span', { className: 'bd-cat-dot', style: { background: curCat.color } }),
-              curCat.name),
+              headerLabelText),
               catPopoverOpen ? h('div', { className: 'wb-cat-header-pop', 'data-chat-cat-pop': '1' },
                 h('div', { className: 'wb-orch-sw-head' },
-                  h('strong', null, '分类'),
-                  pref.archived ? h('span', { className: 'bd-tag archived' }, '已归档') : null),
-                h('div', { className: 'wb-cat-pop-grid' },
-                  [...allCats, UNCATEGORIZED_META].map(c => h('button', {
-                    key: c.id,
+                  h('strong', null, '标签（多选）'),
+                  curCatIds.length > 0 ? h('button', {
                     type: 'button',
-                    className: `bd-quick-cat-opt ${curCatId === c.id ? 'active' : ''}`,
+                    className: 'wb-link-btn',
+                    style: { fontSize: '11px' },
                     disabled: catSwitching,
-                    onClick: () => {
-                      void applyPref({ category: c.id === UNCATEGORIZED_ID ? '' : c.id }).then(() => setCatPopoverOpen(false));
+                    onClick: () => void applyPref({ categories: [] }),
+                  }, '清空') : (pref.archived ? h('span', { className: 'bd-tag archived' }, '已归档') : null)),
+                h('div', { className: 'wb-cat-pop-grid' },
+                  allCats.map(c => {
+                    const on = curCatIds.includes(c.id);
+                    return h('button', {
+                      key: c.id,
+                      type: 'button',
+                      className: `bd-quick-cat-opt ${on ? 'active' : ''}`,
+                      'aria-pressed': on,
+                      disabled: catSwitching,
+                      style: on ? { borderColor: hexToRgba(c.color, 0.45), background: hexToRgba(c.color, 0.12), color: c.color } : undefined,
+                      onClick: () => {
+                        const next = on ? curCatIds.filter(x => x !== c.id) : cleanCategoryIds([...curCatIds, c.id]);
+                        void applyPref({ categories: next });
+                      },
                     },
-                  },
-                  h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
-                  h('span', null, c.name)))),
+                    h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
+                    h('span', { style: { flex: 1, textAlign: 'left' } }, c.name),
+                    on ? h('span', { className: 'bd-opt-check' }, '✓') : null);
+                  })),
                 h('div', { className: 'wb-cat-pop-divider' }),
+                headerWsRepos.length > 0 ? h(React.Fragment, null,
+                  h('div', { className: 'wb-orch-sw-head' }, h('strong', null, '关联仓库（多选）')),
+                  h('div', { className: 'wb-side-repo-chips' },
+                    headerWsRepos.map(r => {
+                      const curRepos = cleanRepos(pref.repos);
+                      const on = curRepos.includes(r.name);
+                      return h('button', {
+                        key: r.name,
+                        type: 'button',
+                        className: `bd-repo-toggle ${on ? 'active' : ''}`,
+                        disabled: catSwitching,
+                        onClick: () => {
+                          const next = on ? curRepos.filter(x => x !== r.name) : cleanRepos([...curRepos, r.name]);
+                          void applyPref({ repos: next });
+                        },
+                      }, on ? `✓ ${r.name}` : r.name);
+                    })),
+                  h('div', { className: 'wb-cat-pop-divider' })) : null,
                 h('div', { className: 'wb-orch-sw-head' }, h('strong', null, '看板状态')),
                 h('div', { className: 'wb-cat-status-row' },
                   [
@@ -2864,7 +2968,7 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
                     setCatPopoverOpen(false);
                     onOpenBoard({
                       workspace: convCwd,
-                      category: curCatId,
+                      category: curCat.id,
                       mode: 'category',
                     });
                   },
@@ -2915,33 +3019,254 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
           conv?.cwd ? h('span', { className: 'wb-chat-cwd', title: `${conv.cwd}\n${shortSessionId(sessionId)}` }, conv.cwd) : null,
           ...(binding?.versions?.length ? [h('span', { key: 'ver', className: 'wb-chip wb-chip-micro' }, binding.versions.join(', '))] : []),
           ...(binding?.labels || []).slice(0, 2).map(lbl => h('span', { key: lbl, className: 'wb-chip wb-chip-micro' }, lbl)),
-          activeRulesInfo.rules.length ? h('div', { className: 'wb-export-wrap', ref: rulesMenuRef },
+          h('div', { className: 'wb-export-wrap', ref: rulesMenuRef },
             h('button', {
               type: 'button',
               className: `wb-meta-link-btn ${rulesPopoverOpen ? 'active' : ''}`,
               'data-active-rules-pill': '1',
-              title: '查看当前对话生效的编码规则',
-              onClick: () => setRulesPopoverOpen(v => !v),
-            }, `规则 ${activeRulesInfo.rules.length}`),
-            rulesPopoverOpen ? h('div', { className: 'wb-rules-popover wb-rules-popover-left', 'data-active-rules-popover': '1' },
-              h('div', { className: 'wb-rules-pop-head' },
-                h('strong', null, `已生效规则 (${activeRulesInfo.rules.length})`),
-                h('span', { className: 'wb-rules-pop-mode' }, activeRulesInfo.syncMode === 'local' ? '原生同步 · 不染Git' : '原生同步 · 团队共享')),
-              h('div', { className: 'wb-rules-pop-list' },
-                activeRulesInfo.rules.map(r => {
-                  const tMeta = TRIGGER_META[r.trigger] || TRIGGER_META.always;
-                  return h('div', { key: r.id, className: 'wb-rules-pop-item' },
-                    h('div', { className: 'wb-rules-pop-row' },
-                      h('span', { className: 'wb-rules-pop-title' }, r.title),
-                      h('span', { className: 'wb-rules-pop-badge' }, tMeta.short)),
-                    r.description ? h('span', { className: 'wb-rules-pop-desc' }, r.description) : null);
-                })),
-              onOpenRules ? h('div', { className: 'wb-rules-pop-foot' },
-                h('button', {
-                  type: 'button',
-                  className: 'wb-btn wb-btn-subtle wb-btn-sm wb-outline-export-btn',
-                  onClick: () => { setRulesPopoverOpen(false); onOpenRules(); },
-                }, '打开规则与提示词库 →')) : null) : null) : null,
+              title: '查看、开关或直接编辑编码规则与快捷提示词',
+              onClick: () => {
+                setRuleEditDraft(null);
+                setRulesPopoverOpen(v => !v);
+              },
+            }, activeRulesInfo.rules.length ? `规则 ${activeRulesInfo.rules.length}` : '规则 / 提示词'),
+            rulesPopoverOpen ? (() => {
+              const allRuleItems = Object.values(storeData?.store?.rules || {}).filter(r => r && r.kind === 'rule');
+              const allPromptItems = Object.values(storeData?.store?.rules || {}).filter(r => r && r.kind === 'prompt');
+              const activeRuleIdSet = new Set(activeRulesInfo.rules.map(r => r.id));
+              const projPath = activeRulesInfo.project || '';
+              const projRuleCfg = projPath
+                ? Object.entries(storeData?.store?.projectRules || {}).find(([k]) => (
+                    String(k).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+                    === String(projPath).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+                  ))?.[1] || null
+                : null;
+              const toggleProjectRule = async rule => {
+                if (!projPath || ruleSaving || !rule?.id) return;
+                setRuleSaving(true);
+                try {
+                  const curIds = new Set(projRuleCfg?.ruleIds || []);
+                  const curDisabled = new Set(projRuleCfg?.disabledGlobalIds || []);
+                  if (rule.global) {
+                    if (activeRuleIdSet.has(rule.id)) curDisabled.add(rule.id);
+                    else curDisabled.delete(rule.id);
+                  } else if (curIds.has(rule.id)) {
+                    curIds.delete(rule.id);
+                  } else {
+                    curIds.add(rule.id);
+                  }
+                  await bridge.post('/rules/project', {
+                    project: projPath,
+                    ruleIds: [...curIds],
+                    disabledGlobalIds: [...curDisabled],
+                    syncMode: projRuleCfg?.syncMode || 'local',
+                  });
+                  await onReloadAll?.();
+                } catch (err) {
+                  setError(err.message || '更新项目规则失败');
+                } finally {
+                  setRuleSaving(false);
+                }
+              };
+              const saveInlineRule = async () => {
+                if (!ruleEditDraft || ruleSaving || !ruleEditDraft.title.trim() || !ruleEditDraft.content.trim()) return;
+                setRuleSaving(true);
+                try {
+                  const res = await bridge.post('/rule', {
+                    ...(ruleEditDraft.id ? { id: ruleEditDraft.id } : {}),
+                    kind: ruleEditDraft.kind,
+                    title: ruleEditDraft.title.trim(),
+                    trigger: ruleEditDraft.kind === 'rule' ? (ruleEditDraft.trigger || 'always') : 'manual',
+                    slashCommand: ruleEditDraft.kind === 'prompt' ? String(ruleEditDraft.slashCommand || '').trim() : '',
+                    content: ruleEditDraft.content,
+                    description: ruleEditDraft.description || '',
+                    glob: ruleEditDraft.glob || '',
+                    tags: Array.isArray(ruleEditDraft.tags) ? ruleEditDraft.tags : [],
+                    global: Boolean(ruleEditDraft.global),
+                    pinned: Boolean(ruleEditDraft.pinned),
+                  });
+                  // Auto-attach newly created rule to current project for instant feedback
+                  if (!ruleEditDraft.id && ruleEditDraft.kind === 'rule' && projPath && res?.rule?.id) {
+                    const curIds = new Set(projRuleCfg?.ruleIds || []);
+                    curIds.add(res.rule.id);
+                    await bridge.post('/rules/project', {
+                      project: projPath,
+                      ruleIds: [...curIds],
+                      disabledGlobalIds: projRuleCfg?.disabledGlobalIds || [],
+                      syncMode: projRuleCfg?.syncMode || 'local',
+                    });
+                  }
+                  setRuleEditDraft(null);
+                  await onReloadAll?.();
+                } catch (err) {
+                  setError(err.message || '保存规则/提示词失败');
+                } finally {
+                  setRuleSaving(false);
+                }
+              };
+              return h('div', { className: 'wb-rules-popover wb-rules-popover-left wb-rules-popover-edit', 'data-active-rules-popover': '1' },
+                h('div', { className: 'wb-rules-pop-head' },
+                  h('div', { className: 'wb-rules-pop-tabs', role: 'tablist' },
+                    h('button', {
+                      type: 'button',
+                      role: 'tab',
+                      'aria-selected': rulesPopTab === 'rules',
+                      className: `wb-rules-tab-btn ${rulesPopTab === 'rules' ? 'active' : ''}`,
+                      'data-rules-pop-tab': 'rules',
+                      onClick: () => { setRuleEditDraft(null); setRulesPopTab('rules'); },
+                    }, `编码规则 (${activeRulesInfo.rules.length}/${allRuleItems.length})`),
+                    h('button', {
+                      type: 'button',
+                      role: 'tab',
+                      'aria-selected': rulesPopTab === 'prompts',
+                      className: `wb-rules-tab-btn ${rulesPopTab === 'prompts' ? 'active' : ''}`,
+                      'data-rules-pop-tab': 'prompts',
+                      onClick: () => { setRuleEditDraft(null); setRulesPopTab('prompts'); },
+                    }, `快捷提示词 (${allPromptItems.length})`)),
+                  !ruleEditDraft ? h('button', {
+                    type: 'button',
+                    className: 'wb-link-btn',
+                    style: { fontSize: '11px' },
+                    'data-rules-pop-new': '1',
+                    onClick: () => setRuleEditDraft({
+                      kind: rulesPopTab === 'prompts' ? 'prompt' : 'rule',
+                      title: '',
+                      trigger: 'always',
+                      slashCommand: '',
+                      content: '',
+                      description: '',
+                      tags: [],
+                      global: false,
+                      pinned: false,
+                    }),
+                  }, rulesPopTab === 'prompts' ? '+ 新建' : '+ 新规则') : null),
+
+                ruleEditDraft
+                  ? h('div', { className: 'wb-rules-inline-editor', 'data-rules-inline-editor': '1' },
+                      h('input', {
+                        className: 'wb-input',
+                        autoFocus: true,
+                        'aria-label': ruleEditDraft.kind === 'prompt' ? '提示词标题' : '规则标题',
+                        placeholder: ruleEditDraft.kind === 'prompt' ? '提示词标题…' : '规则标题…',
+                        value: ruleEditDraft.title,
+                        onChange: e => setRuleEditDraft(d => ({ ...d, title: e.target.value })),
+                      }),
+                      ruleEditDraft.kind === 'prompt'
+                        ? h('input', {
+                            className: 'wb-input',
+                            placeholder: '快捷命令（可选，如 review）',
+                            value: ruleEditDraft.slashCommand || '',
+                            onChange: e => setRuleEditDraft(d => ({ ...d, slashCommand: e.target.value })),
+                          })
+                        : h('select', {
+                            className: 'wb-input',
+                            value: ruleEditDraft.trigger || 'always',
+                            onChange: e => setRuleEditDraft(d => ({ ...d, trigger: e.target.value })),
+                          },
+                          Object.entries(TRIGGER_META).map(([k, v]) => h('option', { key: k, value: k }, `${v.short} · ${v.label || v.short}`))),
+                      h('textarea', {
+                        className: 'wb-input wb-rules-edit-textarea',
+                        rows: 5,
+                        'aria-label': ruleEditDraft.kind === 'prompt' ? '提示词内容' : '规则内容',
+                        placeholder: ruleEditDraft.kind === 'prompt' ? '输入提示词模板内容（支持 {{变量}}）…' : '输入编码规则约束内容…',
+                        value: ruleEditDraft.content,
+                        onChange: e => setRuleEditDraft(d => ({ ...d, content: e.target.value })),
+                      }),
+                      h('div', { className: 'wb-rules-edit-actions' },
+                        h('button', {
+                          type: 'button',
+                          className: 'wb-btn wb-btn-sm',
+                          disabled: ruleSaving,
+                          onClick: () => setRuleEditDraft(null),
+                        }, '取消'),
+                        h('button', {
+                          type: 'button',
+                          className: 'wb-btn wb-btn-primary wb-btn-sm',
+                          'data-rules-inline-save': '1',
+                          disabled: ruleSaving || !ruleEditDraft.title.trim() || !ruleEditDraft.content.trim(),
+                          onClick: () => void saveInlineRule(),
+                        }, ruleSaving ? '保存中…' : '保存')))
+                  : rulesPopTab === 'rules'
+                    ? h('div', { className: 'wb-rules-pop-list' },
+                        allRuleItems.length
+                          ? allRuleItems.map(r => {
+                              const tMeta = TRIGGER_META[r.trigger] || TRIGGER_META.always;
+                              const checked = activeRuleIdSet.has(r.id);
+                              return h('div', { key: r.id, className: `wb-rules-pop-item ${checked ? 'on' : ''}` },
+                                h('div', { className: 'wb-rules-pop-row' },
+                                  h('label', { className: 'wb-rules-pop-check' },
+                                    h('input', {
+                                      type: 'checkbox',
+                                      disabled: ruleSaving || !projPath,
+                                      checked,
+                                      onChange: () => void toggleProjectRule(r),
+                                    }),
+                                    h('span', { className: 'wb-rules-pop-title' }, r.title)),
+                                  h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 } },
+                                    h('span', { className: 'wb-rules-pop-badge' }, tMeta.short),
+                                    h('button', {
+                                      type: 'button',
+                                      className: 'wb-link-btn',
+                                      style: { fontSize: '11px', padding: 0 },
+                                      'data-rules-pop-edit': r.id,
+                                      onClick: () => setRuleEditDraft({
+                                        id: r.id,
+                                        kind: 'rule',
+                                        title: r.title || '',
+                                        trigger: r.trigger || 'always',
+                                        glob: r.glob || '',
+                                        description: r.description || '',
+                                        content: r.content || '',
+                                        tags: r.tags || [],
+                                        global: Boolean(r.global),
+                                        pinned: Boolean(r.pinned),
+                                      }),
+                                    }, '编辑'))),
+                                r.description ? h('span', { className: 'wb-rules-pop-desc' }, r.description) : null);
+                            })
+                          : h('div', { className: 'wb-rules-pop-empty' }, '暂无规则，点击右上角「+ 新规则」直接添加'))
+                    : h('div', { className: 'wb-rules-pop-list' },
+                        allPromptItems.length
+                          ? allPromptItems.map(p => h('div', { key: p.id, className: 'wb-rules-pop-item' },
+                              h('div', { className: 'wb-rules-pop-row' },
+                                h('span', { className: 'wb-rules-pop-title' }, p.slashCommand ? `/${p.slashCommand} · ${p.title}` : p.title),
+                                h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 } },
+                                  h('button', {
+                                    type: 'button',
+                                    className: 'wb-link-btn',
+                                    style: { fontSize: '11px', padding: 0 },
+                                    onClick: () => {
+                                      insertExpandedPrompt(p.content || '', { start: draft.length, end: draft.length });
+                                      setRulesPopoverOpen(false);
+                                    },
+                                  }, '插入'),
+                                  h('button', {
+                                    type: 'button',
+                                    className: 'wb-link-btn',
+                                    style: { fontSize: '11px', padding: 0 },
+                                    'data-rules-pop-edit': p.id,
+                                    onClick: () => setRuleEditDraft({
+                                      id: p.id,
+                                      kind: 'prompt',
+                                      title: p.title || '',
+                                      slashCommand: p.slashCommand || '',
+                                      description: p.description || '',
+                                      content: p.content || '',
+                                      tags: p.tags || [],
+                                      global: Boolean(p.global),
+                                      pinned: Boolean(p.pinned),
+                                    }),
+                                  }, '编辑'))),
+                              p.content ? h('span', { className: 'wb-rules-pop-desc' }, p.content.slice(0, 72)) : null))
+                          : h('div', { className: 'wb-rules-pop-empty' }, '暂无快捷提示词，点击右上角「+ 新建」直接创建')),
+
+                onOpenRules ? h('div', { className: 'wb-rules-pop-foot' },
+                  h('button', {
+                    type: 'button',
+                    className: 'wb-btn wb-btn-subtle wb-btn-sm wb-outline-export-btn',
+                    onClick: () => { setRulesPopoverOpen(false); setRuleEditDraft(null); onOpenRules(); },
+                  }, '打开规则与提示词库 →')) : null);
+            })() : null),
           (() => {
             const sharedRows = delegations
               .filter(d => (d.status === 'completed' || d.status === 'failed') && (d.summary || d.error))
@@ -3815,6 +4140,7 @@ export function ChatPane({ sessionId, storeData, globalApprovals = null, globalQ
             ref: textareaRef,
             className: 'wb-composer-textarea',
             'aria-label': '输入对话消息',
+            'data-composer-max-lines': String(composerMaxLines),
             rows: 2,
             placeholder: busy
               ? '运行中也可随时插话…（Enter 排队补充 / 工具间隙热注入，Ctrl+Enter 立即打断改发）'

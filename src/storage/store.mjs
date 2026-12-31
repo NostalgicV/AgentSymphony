@@ -24,6 +24,7 @@ export function emptyStore() {
     labelColors: {},
     categories: DEFAULT_CATEGORIES.map(c => ({ ...c })),
     workspaceCategories: {},
+    workspaceRepos: {},
     statuses: DEFAULT_STATUSES.map(id => ({ id, name: '', color: '' })),
     operations: {},
     merges: {},
@@ -44,7 +45,7 @@ export function normalizeStore(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('台账格式错误');
   if (!Number.isInteger(raw.version) || raw.version < 1 || raw.version > 5) throw new Error('不支持的台账版本');
   const seed = emptyStore();
-  for (const field of ['projects', 'tasks', 'sessions', 'sessionPrefs', 'rules', 'projectRules', 'providers', 'mcpServers', 'agents', 'orchestrators', 'delegations', 'labelColors', 'workspaceCategories', 'operations', 'merges']) {
+  for (const field of ['projects', 'tasks', 'sessions', 'sessionPrefs', 'rules', 'projectRules', 'providers', 'mcpServers', 'agents', 'orchestrators', 'delegations', 'labelColors', 'workspaceCategories', 'workspaceRepos', 'operations', 'merges']) {
     if (raw[field] !== undefined && (!raw[field] || typeof raw[field] !== 'object' || Array.isArray(raw[field]))) {
       throw new Error(`台账字段 ${field} 格式错误`);
     }

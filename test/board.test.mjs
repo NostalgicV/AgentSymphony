@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import {
   DEFAULT_CATEGORIES,
   UNCATEGORIZED_ID,
+  UNASSIGNED_REPO_ID,
   buildBoardThreads,
   filterBoardThreads,
   formatBoardMarkdown,
@@ -43,7 +44,7 @@ test('board-shared shows forked conversations as independent cards with own cate
       'agy:local:done1': { project: 'D:\\Repo\\Vibe' },
     },
     sessionPrefs: {
-      'agy:local:hub': { category: 'feature', summary: '接口改造完成', tags: ['多门店'] },
+      'agy:local:hub': { categories: ['feature', 'incident'], summary: '接口改造完成', tags: ['多门店'] },
       'agy:local:fork1': { category: 'billing', boardStatus: 'inbox', summary: '新需求：开票导出' },
       'agy:local:done1': { category: 'experiment', boardStatus: 'done', summary: '实验完成' },
       'agy:local:archived1': { category: 'feature', archived: true },
@@ -90,6 +91,7 @@ test('board-shared shows forked conversations as independent cards with own cate
   assert.equal(hub.delegationCount, 1, 'Only hub own delegations count on hub');
   assert.equal(hub.boardColumn, 'review', 'Fork delegation must NOT falsely bubble into parent hub');
   assert.equal(hub.category, 'feature');
+  assert.deepEqual(hub.categories, ['feature']); // incident filtered out because DemoApp workspaceCategories only has feature & billing
 
   const fork = threads.find(t => t.id === 'agy:local:fork1');
   assert.ok(fork);
@@ -189,13 +191,15 @@ test('EpochService persists per-workspace /categories CRUD independently and cle
       color: '#0ea5e9',
     });
 
-    await service.dispatch('POST', '/session/pref', { sessionId: 'agy:local:wsA1', category: catA.id, summary: 'A' });
-    await service.dispatch('POST', '/session/pref', { sessionId: 'agy:local:wsB1', category: catA.id, summary: 'B' });
+    // Multi-label support: add another label and verify a conversation holds both and appears under both filters
+    await service.dispatch('POST', '/session/pref', { sessionId: 'agy:local:wsA1', categories: [catA.id, 'feature'], summary: 'A' });
+    await service.dispatch('POST', '/session/pref', { sessionId: 'agy:local:wsB1', categories: [catA.id], summary: 'B' });
+    assert.deepEqual(store.read().sessionPrefs['agy:local:wsA1'].categories, [catA.id, 'feature']);
 
-    // Remove catA ONLY from Alpha -> wsA1 cleared, wsB1 untouched!
+    // Remove catA ONLY from Alpha -> removed from wsA1's array (feature preserved!), wsB1 untouched!
     await service.dispatch('POST', '/categories', { action: 'remove', workspace: 'D:\\Work\\Alpha', id: catA.id });
-    assert.equal(store.read().sessionPrefs['agy:local:wsA1'].category, undefined);
-    assert.equal(store.read().sessionPrefs['agy:local:wsB1'].category, catA.id);
+    assert.deepEqual(store.read().sessionPrefs['agy:local:wsA1'].categories, ['feature']);
+    assert.deepEqual(store.read().sessionPrefs['agy:local:wsB1'].categories, [catA.id]);
 
     // Can delete ALL custom categories in a workspace cleanly (0 left, stays empty array)
     for (const c of [...getCategories(store.read(), 'D:\\Work\\Alpha')]) {
@@ -210,7 +214,7 @@ test('EpochService persists per-workspace /categories CRUD independently and cle
     // Clearing remaining fields prunes empty sessionPrefs entry
     await service.dispatch('POST', '/session/pref', {
       sessionId: 'agy:local:wsA1',
-      category: UNCATEGORIZED_ID,
+      categories: [],
       boardStatus: 'auto',
       summary: '',
       tags: [],
@@ -279,6 +283,71 @@ test('stale running/queued delegations are reconciled on startup and never stick
     assert.equal(state.store.delegations.d_stale_1.status, 'failed');
     assert.equal(state.store.delegations.d_stale_2.status, 'failed');
     assert.equal(state.store.delegations.d_stale_1.staleReconciled, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workspace sub-repos support auto git scan, manual add/remove, multi-select filtering, and groupBy repo markdown', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'epoch-repo-test-'));
+  const ws = join(dir, 'FreeTee');
+  mkdirSync(join(ws, 'freetee_service', '.git'), { recursive: true });
+  mkdirSync(join(ws, 'freetee_app', '.git'), { recursive: true });
+  mkdirSync(join(ws, 'outputs'), { recursive: true }); // ignored non-git dir
+  try {
+    const store = new Store(join(dir, 'data'));
+    const provider = Object.assign(new EventEmitter(), {
+      capabilities: { create: true, fork: 'native' },
+      list: async () => ({
+        sessions: [
+          { id: 'agy:local:r1', title: '跨仓接口联调', cwd: ws, state: 'idle' },
+          { id: 'agy:local:r2', title: '纯后端排障', cwd: ws, state: 'idle' },
+          { id: 'agy:local:r3', title: '未分配对话', cwd: ws, state: 'idle' },
+        ],
+      }),
+      conversation: async id => ({ id, title: 'T', turns: [], messages: [] }),
+      statuses: async () => ({}),
+      creationProjects: async () => ({ projects: [] }),
+      engineStatus: async () => [],
+    });
+    const service = new EpochService({ storage: store, provider });
+
+    // Auto-scan detects only .git subdirectories
+    const scanRes = await service.dispatch('POST', '/workspace/repos', { action: 'scan', workspace: ws });
+    assert.deepEqual(scanRes.repos.map(r => r.name), ['freetee_app', 'freetee_service']);
+
+    // Manual module add
+    const addRes = await service.dispatch('POST', '/workspace/repos', { action: 'add', workspace: ws, name: '公共配置' });
+    assert.ok(addRes.repos.some(r => r.name === '公共配置' && r.source === 'manual'));
+
+    // Multi-select repos persisted on sessionPrefs
+    await service.dispatch('POST', '/session/pref', {
+      sessionId: 'agy:local:r1',
+      repos: ['freetee_service', 'freetee_app', 'freetee_service'],
+    });
+    await service.dispatch('POST', '/session/pref', {
+      sessionId: 'agy:local:r2',
+      repos: ['freetee_service'],
+    });
+
+    const { threads } = buildBoardThreads({
+      store: store.read(),
+      sessions: (await provider.list()).sessions,
+      workspace: ws,
+    });
+    assert.equal(filterBoardThreads(threads, { repo: 'freetee_service' }).length, 2);
+    assert.equal(filterBoardThreads(threads, { repo: 'freetee_app' }).length, 1);
+    assert.equal(filterBoardThreads(threads, { repo: UNASSIGNED_REPO_ID }).length, 1);
+    assert.equal(filterBoardThreads(threads, { query: 'freetee_app' }).length, 1);
+
+    const md = formatBoardMarkdown({ title: 'FreeTee', threads, groupBy: 'repo' });
+    assert.match(md, /## freetee_app \(1\)/);
+    assert.match(md, /## freetee_service \(2\)/);
+    assert.match(md, /## 未指定仓库 \(1\)/);
+
+    // Removing a repo clears it only from sessions in that workspace
+    await service.dispatch('POST', '/workspace/repos', { action: 'remove', workspace: ws, name: 'freetee_app' });
+    assert.deepEqual(store.read().sessionPrefs['agy:local:r1'].repos, ['freetee_service']);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

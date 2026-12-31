@@ -40,6 +40,8 @@ export function StudioSelect({
   ariaLabel,
   title,
   disabled = false,
+  searchable = false,
+  searchPlaceholder = '搜索名称…',
   variant = 'default', // 'default' | 'ghost'
   placement = 'bottom', // 'bottom' | 'top'
   footerAction = null, // { label, onClick }
@@ -47,9 +49,21 @@ export function StudioSelect({
 }) {
   const [open, setOpen] = React.useState(false);
   const [activeIdx, setActiveIdx] = React.useState(0);
+  const [searchQuery, setSearchQuery] = React.useState('');
   const rootRef = React.useRef(null);
+  const searchInputRef = React.useRef(null);
 
   const selected = options.find(opt => opt.value === value);
+
+  const visibleOptions = React.useMemo(() => {
+    const q = searchable ? searchQuery.trim().toLowerCase() : '';
+    if (!q) return options;
+    return options.filter(opt => (
+      String(opt.label || '').toLowerCase().includes(q)
+      || String(opt.sub || '').toLowerCase().includes(q)
+      || String(opt.searchText || '').toLowerCase().includes(q)
+    ));
+  }, [options, searchable, searchQuery]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -61,17 +75,25 @@ export function StudioSelect({
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
+    if (searchable) {
+      setTimeout(() => searchInputRef.current?.focus(), 0);
+    }
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [open]);
+  }, [open, searchable]);
+
+  React.useEffect(() => {
+    setActiveIdx(0);
+  }, [searchQuery]);
 
   const toggle = () => {
     if (disabled) return;
     setOpen(prev => {
       const next = !prev;
       if (next) {
+        setSearchQuery('');
         const idx = Math.max(0, options.findIndex(o => o.value === value));
         setActiveIdx(idx);
       }
@@ -82,7 +104,24 @@ export function StudioSelect({
   const selectOption = opt => {
     if (!opt || opt.disabled) return;
     setOpen(false);
+    setSearchQuery('');
     if (opt.value !== value) onChange?.(opt.value);
+  };
+
+  const onMenuKeyDown = e => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (visibleOptions.length) setActiveIdx(i => (i + 1) % visibleOptions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (visibleOptions.length) setActiveIdx(i => (i - 1 + visibleOptions.length) % visibleOptions.length);
+    } else if (e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+      e.preventDefault();
+      if (visibleOptions[activeIdx]) selectOption(visibleOptions[activeIdx]);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setOpen(false);
+    }
   };
 
   const onTriggerKeyDown = e => {
@@ -93,19 +132,7 @@ export function StudioSelect({
       return;
     }
     if (!open) return;
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      if (options.length) setActiveIdx(i => (i + 1) % options.length);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (options.length) setActiveIdx(i => (i - 1 + options.length) % options.length);
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      if (options[activeIdx]) selectOption(options[activeIdx]);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      setOpen(false);
-    }
+    onMenuKeyDown(e);
   };
 
   return h('div', {
@@ -133,9 +160,20 @@ export function StudioSelect({
     role: 'listbox',
     'aria-label': ariaLabel,
   },
-  options.length
+  searchable ? h('div', { className: 'st-select-search-wrap', onClick: e => e.stopPropagation() },
+    h('input', {
+      ref: searchInputRef,
+      type: 'search',
+      className: 'st-select-search',
+      'aria-label': `${ariaLabel || '选项'}搜索`,
+      placeholder: searchPlaceholder,
+      value: searchQuery,
+      onChange: e => setSearchQuery(e.target.value),
+      onKeyDown: onMenuKeyDown,
+    })) : null,
+  visibleOptions.length
     ? h('div', { className: 'st-select-list' },
-        options.map((opt, idx) => {
+        visibleOptions.map((opt, idx) => {
           const isSelected = opt.value === value;
           return h('button', {
             key: String(opt.value),
@@ -154,7 +192,7 @@ export function StudioSelect({
             opt.sub ? h('span', { className: 'st-select-opt-sub' }, opt.sub) : null),
           isSelected ? h(CheckIcon) : opt.badge ? h('span', { className: 'st-select-opt-badge' }, opt.badge) : null);
         }))
-    : h('div', { className: 'st-select-empty' }, '暂无可选项'),
+    : h('div', { className: 'st-select-empty' }, searchQuery.trim() ? '无匹配项' : '暂无可选项'),
   footerAction ? h('div', { className: 'st-select-footer' },
     h('button', {
       type: 'button',

@@ -4,6 +4,7 @@ pub mod rules;
 pub mod secrets;
 pub mod store;
 pub mod transcript;
+pub mod wb_audit;
 pub mod workspace_tools;
 pub mod worktree;
 

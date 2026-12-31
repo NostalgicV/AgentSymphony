@@ -1,5 +1,6 @@
 pub mod aliyun;
 pub mod merge;
+pub mod workbench;
 
 use std::future::Future;
 use std::pin::Pin;

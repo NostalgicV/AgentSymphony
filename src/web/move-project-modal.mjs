@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { bridge } from './bridge.mjs';
-import { getCategories, UNCATEGORIZED_ID, UNCATEGORIZED_META, hexToRgba } from '../shared/board-shared.mjs';
+import { cleanCategoryIds, getCategories, getSessionCategoryIds, hexToRgba } from '../shared/board-shared.mjs';
 import { workspaceIdentity } from '../core/workspaces.mjs';
 
 const h = React.createElement;
@@ -24,10 +24,10 @@ export function MoveProjectModal({ session, workspaces = [], store = null, onClo
     || Object.values(binding.backendSlots || {}).some(v => /^(?:codex|openai):/.test(String(v)));
 
   const currentCats = React.useMemo(() => getCategories(store, currentProject), [store, currentProject]);
-  const currentCatId = pref.category || UNCATEGORIZED_ID;
-  const currentCatName = React.useMemo(
-    () => currentCats.find(c => c.id === currentCatId)?.name || '',
-    [currentCats, currentCatId],
+  const currentCatIds = React.useMemo(() => getSessionCategoryIds(pref, new Set(currentCats.map(c => c.id))), [pref, currentCats]);
+  const currentCatNames = React.useMemo(
+    () => currentCatIds.map(id => currentCats.find(c => c.id === id)?.name).filter(Boolean),
+    [currentCats, currentCatIds],
   );
 
   const otherWorkspaces = React.useMemo(() => (
@@ -35,7 +35,7 @@ export function MoveProjectModal({ session, workspaces = [], store = null, onClo
   ), [workspaces, currentProject]);
 
   const [targetProject, setTargetProject] = React.useState(() => otherWorkspaces[0]?.path || '');
-  const [targetCategory, setTargetCategory] = React.useState('');
+  const [targetCategories, setTargetCategories] = React.useState([]);
   const [syncCwd, setSyncCwd] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState('');
@@ -46,28 +46,23 @@ export function MoveProjectModal({ session, workspaces = [], store = null, onClo
     [store, targetProject],
   );
 
-  // Auto-match same ID or same name category whenever the target project changes
+  // Auto-match all same-ID or same-name labels whenever the target project changes
   React.useEffect(() => {
     if (!targetProject.trim()) {
-      setTargetCategory(UNCATEGORIZED_ID);
+      setTargetCategories([]);
       return;
     }
-    if (currentCatId && currentCatId !== UNCATEGORIZED_ID) {
-      const byId = targetCats.find(c => c.id === currentCatId);
-      if (byId) {
-        setTargetCategory(byId.id);
-        return;
-      }
-      if (currentCatName) {
-        const byName = targetCats.find(c => c.name === currentCatName);
-        if (byName) {
-          setTargetCategory(byName.id);
-          return;
-        }
-      }
+    const matched = [];
+    for (const cid of currentCatIds) {
+      const byId = targetCats.find(c => c.id === cid);
+      if (byId) matched.push(byId.id);
     }
-    setTargetCategory(UNCATEGORIZED_ID);
-  }, [targetProject, targetCats, currentCatId, currentCatName]);
+    for (const cname of currentCatNames) {
+      const byName = targetCats.find(c => c.name === cname);
+      if (byName && !matched.includes(byName.id)) matched.push(byName.id);
+    }
+    setTargetCategories(cleanCategoryIds(matched));
+  }, [targetProject, targetCats, currentCatIds, currentCatNames]);
 
   React.useEffect(() => {
     ref.current?.showModal();
@@ -91,7 +86,7 @@ export function MoveProjectModal({ session, workspaces = [], store = null, onClo
       const res = await bridge.post('/session/move-project', {
         sessionId,
         targetProject: cleanTarget,
-        category: targetCategory === UNCATEGORIZED_ID ? '' : targetCategory,
+        categories: targetCategories,
         syncCwd,
       });
       await onMoved?.(res);
@@ -139,17 +134,21 @@ export function MoveProjectModal({ session, workspaces = [], store = null, onClo
       onClick: () => setTargetProject(w.path),
     }, w.name))) : null,
   targetProject.trim() ? h('div', { className: 'wb-move-cat-section' },
-    h('span', { className: 'wb-newchat-cat-lbl' }, `目标项目分类（${shortName(targetProject.trim())}）`),
+    h('span', { className: 'wb-newchat-cat-lbl' }, `目标项目标签（可多选 · ${shortName(targetProject.trim())}）`),
     h('div', { className: 'wb-move-project-chips' },
-      [...targetCats, UNCATEGORIZED_META].map(c => h('button', {
-        key: c.id,
-        type: 'button',
-        className: `bd-chip-toggle ${targetCategory === c.id ? 'active' : ''}`,
-        style: targetCategory === c.id ? { borderColor: hexToRgba(c.color, 0.5), background: hexToRgba(c.color, 0.14), color: c.color } : undefined,
-        onClick: () => setTargetCategory(c.id),
-      },
-      h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
-      c.name)))) : null,
+      targetCats.map(c => {
+        const on = targetCategories.includes(c.id);
+        return h('button', {
+          key: c.id,
+          type: 'button',
+          className: `bd-chip-toggle ${on ? 'active' : ''}`,
+          'aria-pressed': on,
+          style: on ? { borderColor: hexToRgba(c.color, 0.5), background: hexToRgba(c.color, 0.14), color: c.color } : undefined,
+          onClick: () => setTargetCategories(prev => prev.includes(c.id) ? prev.filter(x => x !== c.id) : cleanCategoryIds([...prev, c.id])),
+        },
+        h('span', { className: 'bd-cat-dot', style: { background: c.color } }),
+        on ? `✓ ${c.name}` : c.name);
+      }))) : null,
   hasLocalJsonSlot ? h('label', { className: 'wb-move-cwd-check' },
     h('input', {
       type: 'checkbox',

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 import { Store } from '../src/storage/store.mjs';
@@ -65,22 +65,47 @@ try {
 
   // 1. Switch to Dual-View Board and verify both status & category views + add category
   console.log('[ui] clicking dual-view board tab...');
-  await page.getByRole('button', { name: '会话看板', exact: true }).click();
+  await page.locator('.wb-nav-item', { hasText: '会话看板' }).click();
   await page.locator('[data-dual-board]').waitFor({ timeout: 6000 });
   await page.locator('[data-board-view="status"]').waitFor({ timeout: 6000 });
-  await page.locator('[data-board-ws-tab="all"]').waitFor({ timeout: 4000 });
+  await page.locator('[data-studio-select="按工作区筛选"]').waitFor({ timeout: 4000 });
+  await page.locator('[data-studio-select="按标签筛选"] .st-select-trigger').click();
+  await page.locator('[data-studio-select="按标签筛选"] .st-select-search').fill('需求');
+  await page.locator('[data-studio-select="按标签筛选"] .st-select-opt', { hasText: '需求开发' }).waitFor({ timeout: 4000 });
+  await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-board-dropdown.png', import.meta.url)) });
+  await page.keyboard.press('Escape');
   await page.locator('[data-board-save-view]').click();
   await page.getByLabel('保存视图名称').fill('日常盯盘');
   await page.getByRole('button', { name: '存', exact: true }).click();
   await page.locator('[data-board-saved-view]', { hasText: '日常盯盘' }).waitFor({ timeout: 4000 });
+  // Verify Label Manager modal can pick from 24 colors, auto-rotate colors, dedupe duplicate colors, add AND delete labels
+  await page.locator('[data-board-manage-cats]').click();
+  await page.locator('[data-cat-manager-modal]').waitFor({ timeout: 4000 });
+  assert.equal(await page.locator('[data-cat-manager-modal] [data-color-swatch]').count(), 24);
+  const initialPreviewColor = await page.locator('[data-cat-mgr-preview]').evaluate(el => getComputedStyle(el).color);
+  // Create a duplicate-colored tag (#ef4444 already used by 线上告警) and verify 一键去重配色 resolves it
+  await page.locator('[data-cat-manager-modal] [data-color-swatch="#ef4444"]').click();
+  await page.getByLabel('管理弹窗新标签名称').fill('临时测试标签');
+  await page.locator('[data-cat-mgr-add-btn]').click();
+  const tempCatRow = page.locator('[data-cat-mgr-row]', { hasText: '' }).filter({ has: page.locator('input[aria-label="编辑标签 临时测试标签"]') });
+  await tempCatRow.waitFor({ timeout: 4000 });
+  const nextPreviewColor = await page.locator('[data-cat-mgr-preview]').evaluate(el => getComputedStyle(el).color);
+  assert.notEqual(nextPreviewColor, 'rgb(239, 68, 68)', `Expected auto-rotated color different from #ef4444, got ${nextPreviewColor}`);
+  assert.ok(initialPreviewColor, 'Expected initial preview color');
+  await page.locator('[data-cat-mgr-dedupe-btn]').waitFor({ timeout: 4000 });
+  await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-label-colors.png', import.meta.url)) });
+  await page.locator('[data-cat-mgr-dedupe-btn]').click();
+  await page.locator('[data-cat-mgr-dedupe-btn]').waitFor({ state: 'hidden', timeout: 4000 });
+  await tempCatRow.locator('[data-cat-mgr-del]').click();
+  await tempCatRow.waitFor({ state: 'hidden', timeout: 4000 });
+  await page.getByRole('button', { name: '完成', exact: true }).click();
   await page.waitForTimeout(180);
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-board.png', import.meta.url)) });
 
-  // 1b. Switch to Category & Search view and verify preset columns
+  // 1b. Switch to Label & Search view and verify preset columns
   await page.locator('[data-board-mode-btn="category"]').click();
   await page.locator('[data-board-view="category"]').waitFor({ timeout: 6000 });
   await page.locator('[data-board-category="feature"]').waitFor({ timeout: 4000 });
-  await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-board-dropdown.png', import.meta.url)) });
 
   // Create a new project from sidebar button to keep later assertions covering project creation
   await page.getByRole('button', { name: '新建项目' }).click();
@@ -93,27 +118,38 @@ try {
   await page.locator('[data-new-project-modal]').waitFor({ state: 'hidden', timeout: 6000 });
   console.log('[ui] dual-view board + create project verified');
 
-  // 2. Create a new Antigravity chat session via sidebar button with image + local file + @workspace file in initial message
-  console.log('[ui] creating new chat with multimodal initial message...');
-  await page.getByRole('button', { name: '+ 新建对话' }).click();
-  await page.locator('[data-new-chat-modal]').waitFor({ timeout: 4000 });
-  await page.getByLabel('工作区绝对路径').fill(cwd);
-  await page.getByLabel('新会话标题').fill('UI 回归验证会话');
+  // 2. Click workspace + button -> immediately creates a default-named session ("新对话") in ChatPane, preserves draft across navigation, and sends multimodal message
+  console.log('[ui] creating instant default-named chat and verifying draft persistence...');
+  await page.locator(`.wb-ws-quick-add[aria-label*="${basename(cwd)}"]`).first().click();
+  await page.locator('[data-chat-session]').waitFor({ timeout: 6000 });
+  const instantTitle = await page.locator('.wb-chat-title-btn').textContent();
+  assert.equal(instantTitle?.trim(), '新对话', `Expected default session title 新对话, got: ${instantTitle}`);
+  const createdSessionId = await page.locator('[data-chat-session]').getAttribute('data-chat-session');
+  // Type draft, switch away to Board, then come back -> draft must remain intact!
+  await page.getByLabel('输入对话消息').fill('切走前输入的草稿内容');
+  await page.locator('.wb-nav-item', { hasText: '会话看板' }).click();
+  await page.locator('[data-dual-board]').waitFor({ timeout: 6000 });
+  await page.locator(`[data-sidebar-session="${createdSessionId}"]`).first().click();
+  await page.locator(`[data-chat-session="${createdSessionId}"]`).waitFor({ timeout: 6000 });
+  assert.equal(await page.getByLabel('输入对话消息').inputValue(), '切走前输入的草稿内容', 'Draft text must persist when switching away and back');
+  // Rename inline right in ChatPane header
+  await page.locator('.wb-chat-title-btn').click();
+  await page.getByLabel('重命名会话标题').fill('UI 回归验证会话');
+  await page.getByRole('button', { name: '保存', exact: true }).click();
+  await page.locator('.wb-chat-title-btn', { hasText: 'UI 回归验证会话' }).waitFor({ timeout: 4000 });
+  // Attach image + local file + @workspace file directly inside ChatPane and send first message
   const initPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
-  await page.locator('[data-newchat-image-input]').setInputFiles({ name: 'mockup.png', mimeType: 'image/png', buffer: initPng });
-  await page.locator('[data-newchat-file-input]').setInputFiles({ name: 'brief.txt', mimeType: 'text/plain', buffer: Buffer.from('初始需求说明', 'utf8') });
-  await page.getByLabel('首条消息引用工作区文件').click();
-  await page.locator('[data-newchat-mention] .wb-mention-item').first().waitFor({ timeout: 5000 });
-  await page.getByLabel('新会话首条消息').press('Enter');
-  await page.locator('[data-newchat-attachments] .wb-att-img-chip').waitFor({ timeout: 4000 });
-  await page.getByLabel('新会话首条消息').fill('请结合截图和文件开始分析');
+  await page.locator('input[type="file"]').setInputFiles({ name: 'mockup.png', mimeType: 'image/png', buffer: initPng });
+  await page.getByLabel('引用工作区文件').click();
+  await page.locator('[data-mention-popover] .wb-mention-item').first().waitFor({ timeout: 5000 });
+  await page.getByLabel('输入对话消息').press('Enter');
+  await page.getByLabel('输入对话消息').fill('请结合截图和文件开始分析');
   await page.waitForTimeout(140);
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-newchat-multimodal.png', import.meta.url)) });
-  await page.getByRole('button', { name: '创建并进入' }).click();
-  await page.locator('[data-chat-session]').waitFor({ timeout: 6000 });
-  await page.getByText('已接收 1 张图片、2 份文件上下文').waitFor({ timeout: 6000 });
+  await page.getByRole('button', { name: '发送' }).click();
+  await page.getByText('已接收 1 张图片、1 份文件上下文').waitFor({ timeout: 6000 });
   await page.locator('[data-chat-state="idle"]').waitFor({ timeout: 6000 });
-  console.log('[ui] entered live chat pane with multimodal initial turn completed');
+  console.log('[ui] entered live chat pane with instant default-named session + draft persistence + multimodal initial turn completed');
 
   // 3. Send a message that triggers Thinking + Permission Approval Bar
   await page.getByLabel('输入对话消息').fill('请执行命令 APPROVE_TEST');
@@ -352,6 +388,15 @@ try {
   await page.locator('[data-active-rules-pill]').waitFor({ timeout: 5000 });
   await page.locator('[data-active-rules-pill]').click();
   await page.locator('[data-active-rules-popover]').waitFor({ timeout: 4000 });
+  // Switch to 快捷提示词 tab and create/edit a prompt inline without leaving ChatPane
+  await page.locator('[data-rules-pop-tab="prompts"]').click();
+  await page.locator('[data-rules-pop-new]').click();
+  await page.locator('[data-rules-inline-editor]').waitFor({ timeout: 4000 });
+  await page.getByLabel('提示词标题').fill('对话内新建提示词');
+  await page.getByLabel('提示词内容').fill('请先给出简要方案再动手改动。');
+  await page.locator('[data-rules-inline-save]').click();
+  await page.locator('[data-active-rules-popover]', { hasText: '对话内新建提示词' }).waitFor({ timeout: 4000 });
+  await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-chat-rules-editor.png', import.meta.url)) });
   // Trigger `/` slash prompt picker while active rules popover is visible
   await page.locator('[data-slash-trigger]').click();
   await page.locator('[data-slash-popover]').waitFor({ timeout: 4000 });
@@ -424,46 +469,32 @@ try {
   assert.ok(previewTxt.includes('深度攻坚') && previewTxt.includes('xhigh'), 'Expected compiled protocol preview to include orchestrator name & override');
   await page.locator('[data-orch-preview-modal]').getByRole('button', { name: '关闭', exact: true }).click();
 
-  // Verify NewChatModal shows Orchestrator selector + 3-column Hub engine + Model + Thinking Effort selectors for both AGY & DeepSeek
+  // Verify clicking + 新建对话 immediately creates a default-named session ("新对话") inside ChatPane
   await page.getByRole('button', { name: '+ 新建对话' }).click();
-  await page.locator('[data-newchat-engine]').waitFor({ timeout: 4000 });
-  await page.locator('[data-newchat-model]').waitFor({ timeout: 4000 });
-  await page.locator('[data-newchat-reasoning]').waitFor({ timeout: 4000 });
-  const engineOptsText = await page.locator('[data-newchat-engine]').textContent();
-  assert.ok(engineOptsText.includes('DeepSeek 官方'), `Expected DeepSeek in Hub engine selector, got: ${engineOptsText}`);
-  const agyModelText = await page.locator('[data-newchat-model]').textContent();
-  assert.ok(agyModelText.includes('Gemini 4 Carbon') || agyModelText.includes('gemini-4-carbon'), `Expected AGY models in selector, got: ${agyModelText}`);
-  const heavyOptVal = await page.locator('[data-newchat-orch-select] option', { hasText: '深度攻坚' }).getAttribute('value');
-  await page.locator('[data-newchat-orch-select]').selectOption(heavyOptVal);
-  // Confirm auto-fill sets reasoning effort to high from 深度攻坚 preset
-  assert.equal(await page.locator('[data-newchat-reasoning]').inputValue(), 'high');
-  await page.locator('[data-newchat-model]').selectOption('gemini-4-carbon');
-  await page.locator('[data-newchat-reasoning]').selectOption('xhigh');
-  await page.waitForTimeout(140);
+  await page.locator('[data-chat-session]').waitFor({ timeout: 6000 });
+  const quickCreatedId = await page.locator('[data-chat-session]').getAttribute('data-chat-session');
+  assert.notEqual(quickCreatedId, origSessionId, 'Expected a brand-new session id');
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-newchat-modal.png', import.meta.url)) });
-  // Switch to DeepSeek provider -> model input & reasoning selector stay visible and update cleanly
-  const deepseekVal = await page.locator('[data-newchat-engine] option', { hasText: 'DeepSeek 官方' }).getAttribute('value');
-  await page.locator('[data-newchat-engine]').selectOption(deepseekVal);
-  await page.locator('[data-newchat-reasoning]').selectOption('high');
-  await page.getByRole('button', { name: '取消', exact: true }).click();
 
-  // Verify chat header quick category pill updates sessionPrefs and context-jumps to pre-filtered Board
+  // Verify chat header multi-select label popover updates sessionPrefs.categories and context-jumps to Board
   await page.locator(`[data-sidebar-session="${origSessionId}"]`).first().click();
   await page.locator(`[data-chat-session="${origSessionId}"]`).waitFor({ timeout: 6000 });
   await page.locator('[data-chat-cat-btn]').waitFor({ timeout: 5000 });
   await page.locator('[data-chat-cat-btn]').click();
   await page.locator('[data-chat-cat-pop] button', { hasText: '需求开发' }).click();
   await page.locator('[data-chat-cat-btn]', { hasText: '需求开发' }).waitFor({ timeout: 4000 });
-  await page.locator('[data-chat-cat-btn]').click();
+  await page.locator('[data-chat-cat-pop] button', { hasText: '优化重构' }).click();
+  await page.locator('[data-chat-cat-btn]', { hasText: '+1' }).waitFor({ timeout: 4000 });
   await page.locator('[data-chat-cat-open-board]').click();
   await page.locator('[data-board-view="category"]').waitFor({ timeout: 6000 });
-  await page.locator('[data-board-cat-pill="feature"].active').waitFor({ timeout: 4000 });
+  await page.locator('[data-studio-select="按标签筛选"] .st-select-label', { hasText: '需求开发' }).waitFor({ timeout: 4000 });
   await page.locator('[data-board-category="feature"] [data-board-card]').first().waitFor({ timeout: 6000 });
+  await page.locator('[data-board-category="refactor"] [data-board-card]').first().waitFor({ timeout: 6000 });
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-board-newchat.png', import.meta.url)) });
   await page.locator('[data-board-mode-btn="status"]').click();
   await page.locator('[data-board-view="status"] [data-board-card]').first().waitFor({ timeout: 6000 });
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-board.png', import.meta.url)) });
-  console.log('[ui] chat header category pill + context-aware board jump + saved view verified');
+  console.log('[ui] chat header multi-label pill + dual-column board + context-aware board jump + saved view verified');
 
   // Trigger a live Codex specialist delegation from origSessionId and verify DelegationRunCard in ChatPane
   const codexAgent = Object.values(storage.read().agents).find(a => a.engine === 'codex' && a.capability === 'write');
@@ -562,16 +593,16 @@ try {
   // Verify Project -> Category filter in topbar (iteration/task filters removed)
   assert.equal(await page.locator('[data-studio-select="画布迭代"]').count(), 0, 'Legacy iteration select should be replaced by category');
   assert.equal(await page.locator('[data-studio-select="画布任务"]').count(), 0, 'Legacy task select should be removed');
-  await page.locator('[data-studio-select="画布分类"] .st-select-trigger').click();
+  await page.locator('[data-studio-select="画布标签"] .st-select-trigger').click();
   await page.locator('.st-select-opt', { hasText: '需求开发' }).click();
-  // Uncategorized standalone session is filtered out by category 'feature'
+  // Unlabeled standalone session is filtered out by label 'feature'
   assert.equal(await page.locator('.st-standalone-card', { hasText: '独立调研会话' }).count(), 0);
   assert.equal(await page.locator(`[data-graph-node="${liveSessionId}"]`).count(), 1);
   await page.waitForTimeout(150);
   await page.screenshot({ path: fileURLToPath(new URL('../artifacts/workbench-graph-cascade.png', import.meta.url)) });
-  // Reset back to All Categories so full DAG + standalone card show in screenshots
-  await page.locator('[data-studio-select="画布分类"] .st-select-trigger').click();
-  await page.locator('.st-select-opt', { hasText: '全部分类' }).click();
+  // Reset back to All Labels so full DAG + standalone card show in screenshots
+  await page.locator('[data-studio-select="画布标签"] .st-select-trigger').click();
+  await page.locator('.st-select-opt', { hasText: '全部标签' }).click();
   await page.locator('.st-standalone-card', { hasText: '独立调研会话' }).waitFor({ timeout: 4000 });
 
   // Click forked node -> verify upstream jump card in right-hand "来龙去脉" inspector + semantic edge pill + card model/context telemetry

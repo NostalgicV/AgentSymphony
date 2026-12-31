@@ -647,6 +647,45 @@ pub fn handle_unbind(store: &SqliteStore, body: &Value) -> Result<Value, StoreEr
     })
 }
 
+pub fn clean_category_ids(raw: &Value) -> Vec<String> {
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(s) = item.as_str() else { continue };
+        let clean = s.trim();
+        if clean.is_empty()
+            || clean == UNCATEGORIZED_ID
+            || matches!(clean, "__proto__" | "constructor" | "prototype")
+        {
+            continue;
+        }
+        if seen.insert(clean.to_string()) {
+            out.push(clean.to_string());
+            if out.len() >= 20 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn has_any_session_pref(o: &serde_json::Map<String, Value>) -> bool {
+    o.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false)
+        || o.get("archived").and_then(|v| v.as_bool()).unwrap_or(false)
+        || o.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false)
+        || o.get("title").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+        || o.get("config").map(|v| !v.is_null()).unwrap_or(false)
+        || o.get("category").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+        || o.get("categories").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+        || o.get("boardStatus").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+        || o.get("summary").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+        || o.get("tags").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+        || o.get("repos").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+}
+
 pub fn handle_session_pref(store: &SqliteStore, body: &Value) -> Result<Value, StoreError> {
     let id = safe_key(&non_empty(body.get("sessionId")))?;
     if id.is_empty() {
@@ -668,13 +707,22 @@ pub fn handle_session_pref(store: &SqliteStore, body: &Value) -> Result<Value, S
         if let Some(b) = body.get("archived").and_then(|v| v.as_bool()) {
             next.insert("archived".into(), json!(b));
         }
-        if let Some(cat_v) = body.get("category") {
+        if let Some(cats_v) = body.get("categories") {
+            let cats = clean_category_ids(cats_v);
+            next.remove("category");
+            if cats.is_empty() {
+                next.remove("categories");
+            } else {
+                next.insert("categories".into(), json!(cats));
+            }
+        } else if let Some(cat_v) = body.get("category") {
             let cat = cat_v.as_str().map(str::trim).unwrap_or("");
+            next.remove("category");
             if cat.is_empty() || cat == UNCATEGORIZED_ID {
-                next.remove("category");
+                next.remove("categories");
             } else {
                 safe_key(cat)?;
-                next.insert("category".into(), json!(cat));
+                next.insert("categories".into(), json!([cat]));
             }
         }
         if let Some(bs_v) = body.get("boardStatus") {
@@ -721,16 +769,16 @@ pub fn handle_session_pref(store: &SqliteStore, body: &Value) -> Result<Value, S
                 next.insert("tags".into(), json!(tags));
             }
         }
+        if let Some(repos_v) = body.get("repos") {
+            let repos = clean_repos(repos_v);
+            if repos.is_empty() {
+                next.remove("repos");
+            } else {
+                next.insert("repos".into(), json!(repos));
+            }
+        }
 
-        let has_any = next.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false)
-            || next.get("archived").and_then(|v| v.as_bool()).unwrap_or(false)
-            || next.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false)
-            || next.get("title").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-            || next.get("config").map(|v| !v.is_null()).unwrap_or(false)
-            || next.get("category").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-            || next.get("boardStatus").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-            || next.get("summary").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-            || next.get("tags").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+        let has_any = has_any_session_pref(&next);
 
         if has_any {
             st["sessionPrefs"][&id] = Value::Object(next);
@@ -785,23 +833,20 @@ pub fn handle_bind(store: &SqliteStore, body: &Value) -> Result<Value, StoreErro
             }
         }
         let previous = st["sessions"].get(&session_id).cloned();
-        let mut binding = json!({
-            "project": project,
-            "versions": versions,
-            "tasks": tasks,
-            "tasksExplicit": true,
-            "labels": labels,
-            "note": note,
-            "forkFrom": previous.as_ref().and_then(|p| p.get("forkFrom")).cloned().unwrap_or(Value::Null),
-            "boundAt": now_iso(),
-        });
-        if let Some(prev) = previous.as_ref() {
-            for keep in ["ref", "title", "mergeId", "mergeFrom", "orchestratorEnabled", "orchestratorId", "allowedSpecialistIds"] {
-                if let Some(v) = prev.get(keep) {
-                    binding[keep] = v.clone();
-                }
-            }
+        let mut binding = previous
+            .clone()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({ "forkFrom": Value::Null }));
+        if !binding.get("forkFrom").is_some() {
+            binding["forkFrom"] = Value::Null;
         }
+        binding["project"] = json!(project);
+        binding["versions"] = json!(versions);
+        binding["tasks"] = json!(tasks);
+        binding["tasksExplicit"] = json!(true);
+        binding["labels"] = json!(labels);
+        binding["note"] = json!(note);
+        binding["boundAt"] = json!(now_iso());
         // Populate ref from <provider>:<host>:<nativeId>
         let parts: Vec<&str> = session_id.splitn(3, ':').collect();
         if parts.len() == 3 {
@@ -883,7 +928,261 @@ pub fn handle_fork_record(store: &SqliteStore, body: &Value) -> Result<Value, St
     })
 }
 
+pub const UNASSIGNED_REPO_ID: &str = "__no_repo__";
+
+pub fn clean_repos(raw: &Value) -> Vec<String> {
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in arr {
+        let name = item
+            .as_str()
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+            .map(|s| s.trim().chars().take(64).collect::<String>())
+            .unwrap_or_default();
+        if name.is_empty() || name == UNASSIGNED_REPO_ID || !seen.insert(name.clone()) {
+            continue;
+        }
+        out.push(name);
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+pub fn scan_sub_repos(workspace: &str) -> Vec<Value> {
+    let clean = workspace.trim();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let root = std::path::Path::new(clean);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.')
+            || matches!(name, "node_modules" | "dist" | "target" | "out" | "outputs" | "build")
+        {
+            continue;
+        }
+        // A git repo or git worktree has a `.git` directory or file inside.
+        if path.join(".git").exists() {
+            out.push(json!({
+                "name": name,
+                "path": path.to_string_lossy().to_string(),
+                "source": "git"
+            }));
+        }
+    }
+    out.sort_by(|a, b| {
+        let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        an.to_lowercase().cmp(&bn.to_lowercase())
+    });
+    out
+}
+
+fn merge_repo_lists(saved: &[Value], scanned: &[Value]) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in saved {
+        let name = item
+            .as_str()
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() || name == UNASSIGNED_REPO_ID || !seen.insert(name.to_string()) {
+            continue;
+        }
+        let path = item
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let source = item
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("git")
+            .to_string();
+        out.push(json!({ "name": name, "path": path, "source": source }));
+    }
+    for item in scanned {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() || name == UNASSIGNED_REPO_ID || !seen.insert(name.to_string()) {
+            continue;
+        }
+        out.push(item.clone());
+    }
+    out.sort_by(|a, b| {
+        let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        an.to_lowercase().cmp(&bn.to_lowercase())
+    });
+    out
+}
+
+pub fn handle_workspace_repos_get(store: &SqliteStore, workspace: &str) -> Result<Value, StoreError> {
+    let ws_key = workspace_category_key(workspace);
+    if ws_key.is_empty() {
+        return Ok(json!({ "workspace": workspace, "repos": [], "candidates": [] }));
+    }
+    let st = store.read_fresh_snapshot()?;
+    let saved_arr = st
+        .get("workspaceRepos")
+        .and_then(|m| m.get(&ws_key))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let repos = merge_repo_lists(&saved_arr, &[]);
+    let candidates = scan_sub_repos(workspace);
+    Ok(json!({
+        "workspace": workspace,
+        "repos": repos,
+        "candidates": candidates,
+        "scannedCount": candidates.len()
+    }))
+}
+
+pub fn handle_workspace_repos_post(
+    store: &SqliteStore,
+    body: &Value,
+    session_ws_map: &std::collections::HashMap<String, String>,
+) -> Result<Value, StoreError> {
+    let action = non_empty(body.get("action"));
+    let workspace = non_empty(body.get("workspace"));
+    let ws_key = workspace_category_key(&workspace);
+    if ws_key.is_empty() {
+        return Err(StoreError::InvalidFormat("必须指定工作区路径 workspace".into()));
+    }
+    safe_key(&ws_key)?;
+    let scanned = if action == "scan" || action == "add" {
+        scan_sub_repos(&workspace)
+    } else {
+        Vec::new()
+    };
+
+    store.update_store(|st| {
+        if !st.get("workspaceRepos").map(|v| v.is_object()).unwrap_or(false) {
+            st["workspaceRepos"] = json!({});
+        }
+        let existing_saved = st["workspaceRepos"]
+            .get(&ws_key)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let next_list = match action.as_str() {
+            "scan" => merge_repo_lists(&existing_saved, &scanned),
+            "add" => {
+                let name: String = non_empty(body.get("name")).chars().take(64).collect();
+                if name.is_empty() || name == UNASSIGNED_REPO_ID {
+                    return Err(StoreError::InvalidFormat("仓库/模块名称不能为空".into()));
+                }
+                let path = non_empty(body.get("path"));
+                let source = {
+                    let s = non_empty(body.get("source"));
+                    if s == "git" { "git" } else { "manual" }
+                };
+                merge_repo_lists(&existing_saved, &[json!({ "name": name, "path": path, "source": source })])
+            }
+            "remove" => {
+                let name = non_empty(body.get("name"));
+                if name.is_empty() {
+                    return Err(StoreError::InvalidFormat("缺少要删除的仓库名 name".into()));
+                }
+                let filtered: Vec<Value> = existing_saved
+                    .into_iter()
+                    .filter(|item| {
+                        item.as_str()
+                            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+                            != Some(name.as_str())
+                    })
+                    .collect();
+                // Clear removed repo from sessions inside this workspace
+                let sessions_obj = st.get("sessions").and_then(|v| v.as_object()).cloned();
+                if let Some(prefs) = st.get_mut("sessionPrefs").and_then(|v| v.as_object_mut()) {
+                    let mut empty_keys = Vec::new();
+                    for (sid, pref) in prefs.iter_mut() {
+                        let s_ws = session_ws_map
+                            .get(sid)
+                            .cloned()
+                            .or_else(|| {
+                                sessions_obj
+                                    .as_ref()
+                                    .and_then(|m| m.get(sid))
+                                    .and_then(|b| b.get("project"))
+                                    .and_then(|v| v.as_str())
+                                    .map(workspace_category_key)
+                            })
+                            .unwrap_or_default();
+                        if s_ws != ws_key {
+                            continue;
+                        }
+                        if let Some(arr) = pref.get("repos").and_then(|v| v.as_array()).cloned() {
+                            let kept: Vec<Value> = arr
+                                .into_iter()
+                                .filter(|x| x.as_str() != Some(name.as_str()))
+                                .collect();
+                            if let Some(o) = pref.as_object_mut() {
+                                if kept.is_empty() {
+                                    o.remove("repos");
+                                } else {
+                                    o.insert("repos".into(), Value::Array(kept));
+                                }
+                                let has_any = has_any_session_pref(o);
+                                if !has_any {
+                                    empty_keys.push(sid.clone());
+                                }
+                            }
+                        }
+                    }
+                    for k in empty_keys {
+                        prefs.remove(&k);
+                    }
+                }
+                filtered
+            }
+            _ => {
+                return Err(StoreError::InvalidFormat(
+                    "action 只能是 scan / add / remove".into(),
+                ));
+            }
+        };
+
+        st["workspaceRepos"][&ws_key] = Value::Array(next_list.clone());
+        Ok(json!({
+            "ok": true,
+            "workspace": workspace,
+            "repos": next_list,
+            "workspaceRepos": st["workspaceRepos"]
+        }))
+    })
+}
+
 pub fn handle_categories(store: &SqliteStore, body: &Value) -> Result<Value, StoreError> {
+    handle_categories_with_sessions(store, body, &std::collections::HashMap::new())
+}
+
+pub fn handle_categories_with_sessions(
+    store: &SqliteStore,
+    body: &Value,
+    session_ws_map: &std::collections::HashMap<String, String>,
+) -> Result<Value, StoreError> {
     let action = non_empty(body.get("action"));
     let workspace = non_empty(body.get("workspace"));
     let ws_key = workspace_category_key(&workspace);
@@ -994,13 +1293,74 @@ pub fn handle_categories(store: &SqliteStore, body: &Value) -> Result<Value, Sto
                     }
                     "remove" => {
                         list.remove(idx);
+                        let sessions_obj = st.get("sessions").and_then(|v| v.as_object()).cloned();
+                        let ws_cats_obj = st
+                            .get("workspaceCategories")
+                            .and_then(|v| v.as_object())
+                            .cloned();
                         if let Some(prefs) = st.get_mut("sessionPrefs").and_then(|v| v.as_object_mut()) {
-                            for pref in prefs.values_mut() {
-                                if pref.get("category").and_then(|v| v.as_str()) == Some(id.as_str()) {
-                                    if let Some(o) = pref.as_object_mut() {
+                            let mut empty_keys = Vec::new();
+                            for (sid, pref) in prefs.iter_mut() {
+                                let matches_legacy = pref.get("category").and_then(|v| v.as_str()) == Some(id.as_str());
+                                let matches_arr = pref
+                                    .get("categories")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.iter().any(|x| x.as_str() == Some(id.as_str())))
+                                    .unwrap_or(false);
+                                if !matches_legacy && !matches_arr {
+                                    continue;
+                                }
+                                let s_ws = session_ws_map
+                                    .get(sid)
+                                    .cloned()
+                                    .or_else(|| {
+                                        sessions_obj
+                                            .as_ref()
+                                            .and_then(|m| m.get(sid))
+                                            .and_then(|b| b.get("project"))
+                                            .and_then(|v| v.as_str())
+                                            .map(workspace_category_key)
+                                    })
+                                    .unwrap_or_default();
+                                let matches_scope = if !ws_key.is_empty() {
+                                    s_ws == ws_key
+                                } else {
+                                    !(
+                                        !s_ws.is_empty()
+                                            && ws_cats_obj
+                                                .as_ref()
+                                                .and_then(|m| m.get(&s_ws))
+                                                .map(|v| v.is_array())
+                                                .unwrap_or(false)
+                                    )
+                                };
+                                if !matches_scope {
+                                    continue;
+                                }
+                                if let Some(o) = pref.as_object_mut() {
+                                    if matches_legacy {
                                         o.remove("category");
                                     }
+                                    if matches_arr {
+                                        if let Some(arr) = o.get("categories").and_then(|v| v.as_array()).cloned() {
+                                            let kept: Vec<Value> = arr
+                                                .into_iter()
+                                                .filter(|x| x.as_str() != Some(id.as_str()))
+                                                .collect();
+                                            if kept.is_empty() {
+                                                o.remove("categories");
+                                            } else {
+                                                o.insert("categories".into(), Value::Array(kept));
+                                            }
+                                        }
+                                    }
+                                    if !has_any_session_pref(o) {
+                                        empty_keys.push(sid.clone());
+                                    }
                                 }
+                            }
+                            for k in empty_keys {
+                                prefs.remove(&k);
                             }
                         }
                     }
@@ -1079,5 +1439,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pref["sessionPrefs"]["agy:local:abc"]["pinned"], true);
+    }
+
+    #[test]
+    fn handle_bind_preserves_assembly_and_relay_fields() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        handle_project(
+            &store,
+            &json!({ "project": "D:\\DemoRepo", "name": "Demo", "initialVersion": "v2" }),
+        )
+        .unwrap();
+        store
+            .update_store(|st| {
+                st["sessions"]["agy:local:s1"] = json!({
+                    "project": "D:\\OldRepo",
+                    "assembly": { "mode": "custom", "specialistIds": ["a1"] },
+                    "backendSlots": { "codex": "codex:local:c1" },
+                    "activeBackend": { "engine": "codex", "sessionId": "codex:local:c1" },
+                    "relaySegments": [{ "engine": "agy" }],
+                    "hadOrchestratorHistory": true
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let res = handle_bind(
+            &store,
+            &json!({
+                "sessionId": "agy:local:s1",
+                "project": "D:\\DemoRepo",
+                "versions": ["v2"],
+                "labels": ["backend"],
+                "note": "keep fields"
+            }),
+        )
+        .unwrap();
+        let b = &res["binding"];
+        assert_eq!(b["project"], "D:\\DemoRepo");
+        assert_eq!(b["labels"], json!(["backend"]));
+        assert_eq!(b["assembly"]["mode"], "custom");
+        assert_eq!(b["backendSlots"]["codex"], "codex:local:c1");
+        assert_eq!(b["activeBackend"]["engine"], "codex");
+        assert_eq!(b["relaySegments"].as_array().unwrap().len(), 1);
+        assert_eq!(b["hadOrchestratorHistory"], true);
     }
 }

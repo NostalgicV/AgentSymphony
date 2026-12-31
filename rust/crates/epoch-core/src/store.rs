@@ -54,10 +54,12 @@ const BUCKET_KEYS: &[&str] = &[
     "labelColors",
     "categories",
     "workspaceCategories",
+    "workspaceRepos",
     "statuses",
     "operations",
     "merges",
     "imports",
+    "settings",
 ];
 
 pub fn empty_store_value() -> Value {
@@ -78,6 +80,7 @@ pub fn empty_store_value() -> Value {
         "labelColors": {},
         "categories": [],
         "workspaceCategories": {},
+        "workspaceRepos": {},
         "statuses": [
             { "id": "open", "name": "", "color": "" },
             { "id": "review", "name": "", "color": "" },
@@ -88,7 +91,8 @@ pub fn empty_store_value() -> Value {
         ],
         "operations": {},
         "merges": {},
-        "imports": []
+        "imports": [],
+        "settings": {}
     })
 }
 
@@ -549,5 +553,36 @@ mod tests {
                 actual: 8
             })
         ));
+    }
+
+    #[test]
+    fn persists_settings_bucket_across_updates_and_reopen() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        store
+            .update_store(|st| {
+                st["settings"]["defaultPermissionMode"] = json!("auto");
+                Ok(())
+            })
+            .unwrap();
+
+        let snap = store.read_fresh_snapshot().unwrap();
+        assert_eq!(snap["settings"]["defaultPermissionMode"], "auto");
+
+        let reopened = SqliteStore::open(dir.path()).unwrap();
+        let snap2 = reopened.read_fresh_snapshot().unwrap();
+        assert_eq!(snap2["settings"]["defaultPermissionMode"], "auto");
+
+        // Clearing the setting persists too
+        reopened
+            .update_store(|st| {
+                if let Some(obj) = st["settings"].as_object_mut() {
+                    obj.remove("defaultPermissionMode");
+                }
+                Ok(())
+            })
+            .unwrap();
+        let snap3 = reopened.read_fresh_snapshot().unwrap();
+        assert!(snap3["settings"].get("defaultPermissionMode").is_none());
     }
 }

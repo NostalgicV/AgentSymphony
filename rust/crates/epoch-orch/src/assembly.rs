@@ -45,6 +45,9 @@ pub struct SessionAssembly {
     /// External MCP server IDs directly mounted on this session (works in `off`, `preset`, and `custom` modes!).
     #[serde(default)]
     pub mcp_server_ids: Vec<String>,
+    /// Per-session override for the built-in workbench management MCP (`""` = inherit global, `"off"`, `"readonly"`, `"auto"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workbench_mcp_mode: String,
     #[serde(default)]
     pub revision: u64,
 }
@@ -59,6 +62,7 @@ impl Default for SessionAssembly {
             overrides: HashMap::new(),
             policy_override: PolicyOverride::default(),
             mcp_server_ids: Vec::new(),
+            workbench_mcp_mode: String::new(),
             revision: 0,
         }
     }
@@ -100,6 +104,8 @@ pub struct EffectiveAssembly {
     pub allowed_ids: HashSet<String>,
     /// Enabled external MCP server IDs mounted directly on this session (available even in single-model mode).
     pub mcp_server_ids: Vec<String>,
+    /// Actual exposed MCP server keys (slugified to match ACP / Codex / OpenAI tool server names).
+    pub mcp_server_labels: Vec<String>,
 }
 
 fn dedup_strings(list: Vec<String>) -> Vec<String> {
@@ -256,6 +262,19 @@ pub fn normalize_assembly_input(
         })
         .unwrap_or_else(|| existing.map(|e| e.mcp_server_ids.clone()).unwrap_or_default());
 
+    let workbench_mcp_mode = if let Some(raw_wb) = input.get("workbenchMcpMode").and_then(|v| v.as_str()) {
+        match raw_wb.trim().to_ascii_lowercase().as_str() {
+            "off" => "off".into(),
+            "readonly" => "readonly".into(),
+            "auto" => "auto".into(),
+            _ => String::new(),
+        }
+    } else {
+        existing
+            .map(|e| e.workbench_mcp_mode.clone())
+            .unwrap_or_default()
+    };
+
     SessionAssembly {
         mode: mode.clone(),
         preset_id: if mode == "preset" { preset_id } else { String::new() },
@@ -276,6 +295,7 @@ pub fn normalize_assembly_input(
             policy_override
         },
         mcp_server_ids,
+        workbench_mcp_mode,
         revision: prev_rev.saturating_add(1),
     }
 }
@@ -326,6 +346,7 @@ pub fn extract_session_assembly(store: &Value, outer_session_id: &str) -> Sessio
             overrides: HashMap::new(),
             policy_override: PolicyOverride::default(),
             mcp_server_ids: Vec::new(),
+            workbench_mcp_mode: String::new(),
             revision: 1,
         };
     }
@@ -346,16 +367,76 @@ pub fn extract_session_assembly(store: &Value, outer_session_id: &str) -> Sessio
         overrides: HashMap::new(),
         policy_override: PolicyOverride::default(),
         mcp_server_ids: Vec::new(),
+        workbench_mcp_mode: String::new(),
         revision: 1,
     }
 }
 
-fn resolve_enabled_mcp_ids(store: &Value, raw_ids: &[String]) -> Vec<String> {
+pub fn normalize_workbench_mcp_mode(raw: Option<&str>, default_val: &str) -> String {
+    match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "off" | "disabled" => "off".into(),
+        "readonly" | "read-only" | "read_only" => "readonly".into(),
+        "auto" | "full" | "enabled" => "auto".into(),
+        _ => default_val.to_string(),
+    }
+}
+
+/// Resolve effective workbench management MCP mode (`"off" | "readonly" | "auto"`) for an outer session.
+/// Delegated specialist child sessions are ALWAYS forced to `"off"` so they cannot mutate global workbench config.
+pub fn resolve_effective_workbench_mcp_mode(store: &Value, outer_session_id: &str) -> String {
+    if !outer_session_id.is_empty() {
+        let is_specialist = store
+            .get("sessions")
+            .and_then(|s| s.get(outer_session_id))
+            .and_then(|b| b.get("delegatedFrom"))
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if is_specialist {
+            return "off".into();
+        }
+        let asm = extract_session_assembly(store, outer_session_id);
+        match asm.workbench_mcp_mode.as_str() {
+            "off" | "readonly" | "auto" => return asm.workbench_mcp_mode,
+            _ => {}
+        }
+    }
+    let global_raw = store
+        .get("settings")
+        .and_then(|s| s.get("workbenchMcpMode"))
+        .and_then(|v| v.as_str());
+    normalize_workbench_mcp_mode(global_raw, "auto")
+}
+
+fn slugify_mcp_server_name(name: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_us = true;
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_us = false;
+        } else if !prev_us {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    let clean: String = out.trim_matches('_').chars().take(28).collect();
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+fn resolve_enabled_mcps(store: &Value, raw_ids: &[String]) -> (Vec<String>, Vec<String>) {
     let Some(servers) = store.get("mcpServers").and_then(|v| v.as_object()) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut used_keys = HashSet::new();
+    used_keys.insert("dev_epoch".to_string());
+    let mut ids = Vec::new();
+    let mut labels = Vec::new();
     for id in raw_ids {
         let clean = id.trim();
         if clean.is_empty() || !seen.insert(clean.to_string()) {
@@ -367,16 +448,31 @@ fn resolve_enabled_mcp_ids(store: &Value, raw_ids: &[String]) -> Vec<String> {
         if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
             continue;
         }
-        out.push(clean.to_string());
+        let raw_name = cfg
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(clean);
+        let mut key = slugify_mcp_server_name(raw_name, clean);
+        if key.is_empty() || !used_keys.insert(key.clone()) {
+            let alt = slugify_mcp_server_name(clean, clean);
+            if alt.is_empty() || !used_keys.insert(alt.clone()) {
+                key = clean.to_string();
+            } else {
+                key = alt;
+            }
+        }
+        ids.push(clean.to_string());
+        labels.push(key);
     }
-    out
+    (ids, labels)
 }
 
 /// Resolve the full effective assembly (policy + effective specialist pool + overrides + external MCPs) for an outer session.
 pub fn resolve_effective_assembly(store: &Value, outer_session_id: &str) -> EffectiveAssembly {
     let asm = extract_session_assembly(store, outer_session_id);
     let agents_map = store.get("agents").and_then(|v| v.as_object());
-    let mcp_server_ids = resolve_enabled_mcp_ids(store, &asm.mcp_server_ids);
+    let (mcp_server_ids, mcp_server_labels) = resolve_enabled_mcps(store, &asm.mcp_server_ids);
 
     if asm.mode == "off" {
         return EffectiveAssembly {
@@ -392,6 +488,7 @@ pub fn resolve_effective_assembly(store: &Value, outer_session_id: &str) -> Effe
             specialists: Vec::new(),
             allowed_ids: HashSet::new(),
             mcp_server_ids,
+            mcp_server_labels,
         };
     }
 
@@ -629,6 +726,7 @@ pub fn resolve_effective_assembly(store: &Value, outer_session_id: &str) -> Effe
         specialists,
         allowed_ids,
         mcp_server_ids,
+        mcp_server_labels,
     }
 }
 
@@ -696,6 +794,19 @@ pub fn build_assembly_hub_guide(eff: &EffectiveAssembly) -> String {
             }
         }
     }
+    if !eff.mcp_server_labels.is_empty() {
+        let mcps = eff
+            .mcp_server_labels
+            .iter()
+            .map(|m| format!("`{m}`"))
+            .collect::<Vec<_>>()
+            .join("、");
+        lines.push(String::new());
+        lines.push("## 当前已直挂外部 MCP 服务".into());
+        lines.push(format!(
+            "本会话已额外挂载：{mcps}。若底层为懒加载（lazy MCP），使用前请先读取对应 MCP 工具定义/schema 再调用，切勿误判为未接入。"
+        ));
+    }
     lines.join("\n")
 }
 
@@ -712,12 +823,28 @@ pub fn build_assembly_exit_notice() -> String {
 /// Compact, high-priority per-turn anchor designed to survive long-context compaction
 /// on Antigravity (ACP resource) and Codex CLI (`developer_instructions`).
 pub fn build_assembly_compact_anchor(eff: &EffectiveAssembly) -> String {
+    let mcp_line = if !eff.mcp_server_labels.is_empty() {
+        let mcps = eff
+            .mcp_server_labels
+            .iter()
+            .map(|m| format!("`{m}`"))
+            .collect::<Vec<_>>()
+            .join("、");
+        Some(format!(
+            "已挂载外部 MCP（可能为懒加载，请勿误判为未接入；如需使用请先读取对应 MCP schema 并按真实服务名调用）：{mcps}。"
+        ))
+    } else {
+        None
+    };
+
     if !eff.enabled {
-        let mut msg = "[当前会话模式 · 单模型直做] 本会话已关闭编排模式并卸载全部专精，请勿调用 delegate_task / wait_delegation，直接基于当前上下文独立完成任务。".to_string();
-        if !eff.mcp_server_ids.is_empty() {
-            msg.push_str(&format!(" 当前已直挂 {} 个外部 MCP 工具服务，可按需直接调用。", eff.mcp_server_ids.len()));
+        let mut lines = vec![
+            "[当前会话模式 · 单模型直做] 本会话未开启编排模式（或已卸载全部专精），请勿调用 delegate_task / wait_delegation，直接基于当前上下文独立完成任务。".to_string()
+        ];
+        if let Some(m) = mcp_line {
+            lines.push(m);
         }
-        return msg;
+        return lines.join("\n");
     }
     let policy_str = if !eff.allow_write {
         "严格只读（禁止写入类委派，仅调用只读专精取证）"
@@ -749,6 +876,9 @@ pub fn build_assembly_compact_anchor(eff: &EffectiveAssembly) -> String {
             "已装配专精（仅限以下 agentId，需完整分工细则可调 list_specialists）：{}。",
             roster.join("；")
         ));
+    }
+    if let Some(m) = mcp_line {
+        lines.push(m);
     }
     let extra = eff.hub_system_prompt.trim();
     if !extra.is_empty() {
@@ -917,8 +1047,8 @@ mod tests {
     fn mcp_server_ids_persist_in_solo_mode_and_filter_disabled() {
         let mut store = sample_store();
         store["mcpServers"] = json!({
-            "sls": { "id": "sls", "name": "SLS日志", "enabled": true, "transport": "stdio", "command": "npx" },
-            "dba": { "id": "dba", "name": "DBA只读", "enabled": true, "transport": "stdio", "command": "npx" },
+            "sls": { "id": "sls", "name": "alibabacloud-sls", "enabled": true, "transport": "stdio", "command": "npx" },
+            "dba": { "id": "dba", "name": "aliyun-dms-prod-readonly", "enabled": true, "transport": "stdio", "command": "npx" },
             "old": { "id": "old", "name": "已停用", "enabled": false, "transport": "stdio", "command": "npx" }
         });
         let asm = normalize_assembly_input(
@@ -934,6 +1064,10 @@ mod tests {
         let eff = resolve_effective_assembly(&store, "agy:local:solo");
         assert!(!eff.enabled);
         assert_eq!(eff.mcp_server_ids, vec!["sls"]);
+        assert_eq!(eff.mcp_server_labels, vec!["alibabacloud_sls"]);
+        let solo_anchor = build_assembly_compact_anchor(&eff);
+        assert!(solo_anchor.contains("`alibabacloud_sls`"));
+        assert!(solo_anchor.contains("懒加载"));
 
         // Switching to preset without specifying mcpServerIds preserves existing MCPs
         let preset_asm = normalize_assembly_input(

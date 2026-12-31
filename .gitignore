@@ -2,6 +2,7 @@
 node_modules/
 dist/
 rust/target/
+rust/update-staging/
 rust/src-tauri/binaries/
 release-dist/
 *.old.*.exe

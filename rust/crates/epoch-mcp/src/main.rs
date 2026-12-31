@@ -1,6 +1,7 @@
 use epoch_mcp::aliyun::{AliyunEnv, AliyunWorkbenchMcp};
 use epoch_mcp::merge::MergeMcpServer;
 use epoch_mcp::run_stdio_server;
+use epoch_mcp::workbench::WorkbenchMcpServer;
 
 #[tokio::main]
 async fn main() {
@@ -25,6 +26,13 @@ async fn main() {
             let handler = AliyunWorkbenchMcp::new(env, "");
             if let Err(e) = run_stdio_server(handler).await {
                 eprintln!("epoch-mcp aliyun error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "workbench" => {
+            let handler = WorkbenchMcpServer::from_env();
+            if let Err(e) = run_stdio_server(handler).await {
+                eprintln!("epoch-mcp workbench error: {e}");
                 std::process::exit(1);
             }
         }

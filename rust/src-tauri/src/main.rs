@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tauri::webview::NewWindowResponse;
 use tauri::{Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use url::Url;
 
@@ -39,6 +40,7 @@ const DESKTOP_BRIDGE_SCRIPT: &str = r#"
     runtime: 'tauri-rust',
     pickDirectory: () => invoke('pick_directory'),
     openPath: (targetPath) => invoke('open_path', { targetPath: String(targetPath || '') }),
+    openExternal: (url) => invoke('open_external', { url: String(url || '') }),
     showInFolder: (targetPath) => invoke('show_in_folder', { targetPath: String(targetPath || '') }),
     saveMarkdownFile: (nameOrObj, content) => {
       const payload = (nameOrObj && typeof nameOrObj === 'object')
@@ -147,11 +149,64 @@ async fn pick_directory() -> Option<String> {
     picked.map(|h| h.path().to_string_lossy().to_string())
 }
 
+fn parse_allowed_external_url(raw_url: &str) -> Result<Url, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("链接为空".into());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("无效链接：{e}"))?;
+    match parsed.scheme() {
+        "http" | "https" | "mailto" => Ok(parsed),
+        other => Err(format!("不支持的链接协议：{other}")),
+    }
+}
+
+fn is_same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn open_external_url(raw_url: &str) -> Result<String, String> {
+    let parsed = parse_allowed_external_url(raw_url)?;
+    let url_str = parsed.as_str().to_string();
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("rundll32.exe");
+        cmd.args(["url.dll,FileProtocolHandler", &url_str])
+            .creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map_err(|e| format!("打开外部链接失败：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&url_str)
+            .spawn()
+            .map_err(|e| format!("打开外部链接失败：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&url_str)
+            .spawn()
+            .map_err(|e| format!("打开外部链接失败：{e}"))?;
+    }
+    Ok(url_str)
+}
+
 #[tauri::command]
 async fn open_path(target_path: String) -> serde_json::Value {
     match open_local_path(&target_path, "") {
         Ok(path) => json!({ "ok": true, "path": path }),
         Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+#[tauri::command]
+async fn open_external(url: String) -> serde_json::Value {
+    match open_external_url(&url) {
+        Ok(opened) => json!({ "ok": true, "url": opened }),
+        Err(e) => json!({ "ok": false, "error": e }),
     }
 }
 
@@ -276,18 +331,35 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             pick_directory,
             open_path,
+            open_external,
             show_in_folder,
             save_markdown_file,
             notify_user
         ])
         .setup(move |app| {
+            let nav_origin = gateway_url.clone();
             let mut win_builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::External(gateway_url.clone()))
                     .title("AgentSymphony")
                     .inner_size(bounds.width, bounds.height)
                     .min_inner_size(960.0, 620.0)
                     .additional_browser_args("--proxy-bypass-list=127.0.0.1;localhost")
-                    .initialization_script(DESKTOP_BRIDGE_SCRIPT);
+                    .initialization_script(DESKTOP_BRIDGE_SCRIPT)
+                    .on_navigation(move |url| {
+                        if matches!(url.scheme(), "http" | "https" | "mailto")
+                            && !is_same_origin(url, &nav_origin)
+                        {
+                            let _ = open_external_url(url.as_str());
+                            return false;
+                        }
+                        true
+                    })
+                    .on_new_window(|url, _features| {
+                        if matches!(url.scheme(), "http" | "https" | "mailto") {
+                            let _ = open_external_url(url.as_str());
+                        }
+                        NewWindowResponse::Deny
+                    });
             if let Some(icon) = app.default_window_icon().cloned() {
                 win_builder = win_builder.icon(icon)?;
             }
@@ -336,4 +408,27 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_external_urls_and_origin_check() {
+        assert!(parse_allowed_external_url("https://github.com/Anyesh/wardrowbe").is_ok());
+        assert!(parse_allowed_external_url("http://example.com/a?x=1&y=2#top").is_ok());
+        assert!(parse_allowed_external_url("mailto:test@example.com").is_ok());
+        assert!(parse_allowed_external_url("javascript:alert(1)").is_err());
+        assert!(parse_allowed_external_url("file:///C:/Windows/System32").is_err());
+        assert!(parse_allowed_external_url("   ").is_err());
+
+        let gw = Url::parse("http://127.0.0.1:43210/").unwrap();
+        let same = Url::parse("http://127.0.0.1:43210/api/state").unwrap();
+        let diff_port = Url::parse("http://127.0.0.1:8080/").unwrap();
+        let external = Url::parse("https://github.com/Anyesh/wardrowbe").unwrap();
+        assert!(is_same_origin(&gw, &same));
+        assert!(!is_same_origin(&gw, &diff_port));
+        assert!(!is_same_origin(&gw, &external));
+    }
 }

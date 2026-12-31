@@ -1,6 +1,7 @@
 mod routes_assembly;
 mod routes_phase2;
 mod routes_runtime;
+mod routes_workbench;
 pub mod ws_proxy;
 
 use std::collections::HashMap;
@@ -465,6 +466,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/workspace/reveal", post(handle_workspace_reveal))
         .route("/api/workspace/diff", get(handle_workspace_diff))
         .route("/api/workspace/diff/revert", post(handle_workspace_diff_revert))
+        .route("/api/workspace/repos", get(routes_runtime::handle_workspace_repos_get).post(routes_runtime::handle_workspace_repos_post))
         .route("/api/transcript/scan", get(handle_transcript_scan))
         // State, Engines, Quota, Conversation
         .route("/api/state", get(routes_runtime::handle_get_state))
@@ -550,6 +552,33 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/api/internal/delegate-task", post(routes_runtime::handle_internal_delegate_task))
         .route("/api/internal/wait-delegation", post(routes_runtime::handle_internal_wait_delegation))
         .route("/api/internal/acceptance-checklist", post(routes_runtime::handle_internal_acceptance_checklist))
+        // Workbench Self-Management MCP Bridge & Audit Undo
+        .route("/api/wb/operations", get(routes_workbench::handle_wb_get_operations_public))
+        .route("/api/wb/undo", post(routes_workbench::handle_wb_undo_public))
+        .route("/api/internal/wb/list-sessions", post(routes_workbench::handle_wb_list_sessions))
+        .route("/api/internal/wb/get-session", post(routes_workbench::handle_wb_get_session))
+        .route("/api/internal/wb/list-meta", post(routes_workbench::handle_wb_list_meta))
+        .route("/api/internal/wb/update-session-meta", post(routes_workbench::handle_wb_update_session_meta))
+        .route("/api/internal/wb/organize-batch", post(routes_workbench::handle_wb_organize_batch))
+        .route("/api/internal/wb/manage-category", post(routes_workbench::handle_wb_manage_category))
+        .route("/api/internal/wb/move-session-project", post(routes_workbench::handle_wb_move_session_project))
+        .route("/api/internal/wb/bind-session", post(routes_workbench::handle_wb_bind_session))
+        .route("/api/internal/wb/delete-session", post(routes_workbench::handle_wb_delete_session))
+        .route("/api/internal/wb/list-rules", post(routes_workbench::handle_wb_list_rules))
+        .route("/api/internal/wb/upsert-rule", post(routes_workbench::handle_wb_upsert_rule))
+        .route("/api/internal/wb/set-project-rules", post(routes_workbench::handle_wb_set_project_rules))
+        .route("/api/internal/wb/sync-rules", post(routes_workbench::handle_wb_sync_rules))
+        .route("/api/internal/wb/delete-rule", post(routes_workbench::handle_wb_delete_rule))
+        .route("/api/internal/wb/list-orchestration", post(routes_workbench::handle_wb_list_orchestration))
+        .route("/api/internal/wb/upsert-agent", post(routes_workbench::handle_wb_upsert_agent))
+        .route("/api/internal/wb/upsert-orchestrator", post(routes_workbench::handle_wb_upsert_orchestrator))
+        .route("/api/internal/wb/clone-orchestrator", post(routes_workbench::handle_wb_clone_orchestrator))
+        .route("/api/internal/wb/apply-assembly", post(routes_workbench::handle_wb_apply_assembly))
+        .route("/api/internal/wb/save-assembly-preset", post(routes_workbench::handle_wb_save_assembly_preset))
+        .route("/api/internal/wb/delete-agent", post(routes_workbench::handle_wb_delete_agent))
+        .route("/api/internal/wb/delete-orchestrator", post(routes_workbench::handle_wb_delete_orchestrator))
+        .route("/api/internal/wb/list-operations", post(routes_workbench::handle_wb_list_operations))
+        .route("/api/internal/wb/undo", post(routes_workbench::handle_wb_undo_internal))
         .route("/api/acceptance-checklist", post(routes_runtime::handle_set_acceptance_checklist))
         .route("/api/delegation/cancel", post(routes_runtime::handle_cancel_delegation))
         .route("/api/delegation/worktree/diff", get(routes_runtime::handle_worktree_diff))

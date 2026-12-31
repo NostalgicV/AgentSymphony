@@ -11,7 +11,7 @@ import { isLiveSessionKey } from '../shared/session-id.mjs';
 import { StudioSelect } from './studio-select.mjs';
 import { ForkSessionModal, countChildForks, suggestForkTitle } from './fork-modal.mjs';
 import { DualBoardView } from './board-view.mjs';
-import { getCategories, resolveCategory, cleanTags, hexToRgba, UNCATEGORIZED_ID, UNCATEGORIZED_META } from '../shared/board-shared.mjs';
+import { getCategories, getSessionCategoryIds, resolveCategory, cleanTags, hexToRgba, UNCATEGORIZED_ID, UNCATEGORIZED_META } from '../shared/board-shared.mjs';
 const h = React.createElement;
 /**
  * 带悬停反馈的元素工厂：可点元素自动打上 `data-de-click`，让注入的样式表接管 hover。
@@ -1260,15 +1260,15 @@ function CanvasView({ data, reload, navigate, error, initialWorkspace, canvasOpt
 	const wsCategories = React.useMemo(() => getCategories(data.store, workspace), [data.store, workspace]);
 	const wsCatIds = React.useMemo(() => new Set(wsCategories.map(c => c.id)), [wsCategories]);
 
-	const resolveSessionCategory = (session) => {
-		const own = sessionPrefs[session.id]?.category;
-		if (typeof own === 'string' && wsCatIds.has(own)) return own;
+	const resolveSessionCategories = (session) => {
+		const own = getSessionCategoryIds(sessionPrefs[session.id], wsCatIds);
+		if (own.length) return own;
 		const hubId = delParentByChild.get(session.id);
 		if (hubId) {
-			const hubCat = sessionPrefs[hubId]?.category;
-			if (typeof hubCat === 'string' && wsCatIds.has(hubCat)) return hubCat;
+			const hubCats = getSessionCategoryIds(sessionPrefs[hubId], wsCatIds);
+			if (hubCats.length) return hubCats;
 		}
-		return UNCATEGORIZED_ID;
+		return [];
 	};
 
 	// Keep categoryFilter valid if workspace/category list changes
@@ -1286,8 +1286,12 @@ function CanvasView({ data, reload, navigate, error, initialWorkspace, canvasOpt
 	const categoryCounts = React.useMemo(() => {
 		const counts = new Map();
 		for (const s of primaryWsSessions) {
-			const cat = resolveSessionCategory(s);
-			counts.set(cat, (counts.get(cat) || 0) + 1);
+			const cats = resolveSessionCategories(s);
+			if (!cats.length) {
+				counts.set(UNCATEGORIZED_ID, (counts.get(UNCATEGORIZED_ID) || 0) + 1);
+			} else {
+				for (const cid of cats) counts.set(cid, (counts.get(cid) || 0) + 1);
+			}
 		}
 		return counts;
 	}, [primaryWsSessions, sessionPrefs, wsCatIds, delParentByChild]);
@@ -1313,17 +1317,23 @@ function CanvasView({ data, reload, navigate, error, initialWorkspace, canvasOpt
 	const sessions = wsAllSessions.filter((session) => {
 		const binding = bindings[session.id];
 		const pref = sessionPrefs[session.id];
-		const catId = resolveSessionCategory(session);
-		if (categoryFilter && catId !== categoryFilter) return false;
+		const catIds = resolveSessionCategories(session);
+		if (categoryFilter) {
+			if (categoryFilter === UNCATEGORIZED_ID) {
+				if (catIds.length > 0) return false;
+			} else if (!catIds.includes(categoryFilter)) {
+				return false;
+			}
+		}
 		if (scope === 'lineage' && !relatedIds.has(session.id)) return false;
-		if (scope === 'uncategorized' && catId !== UNCATEGORIZED_ID) return false;
+		if (scope === 'uncategorized' && catIds.length > 0) return false;
 		const tags = sessionTagsOf(session);
 		if (labelFilter.length > 0 && !labelFilter.some((label) => tags.includes(label))) return false;
 		if (cleanQuery) {
 			const ws = workspaceOf(session);
-			const catName = resolveCategory(wsCategories, catId)?.name || '';
+			const catNames = catIds.map(id => resolveCategory(wsCategories, id)?.name || '').join(' ');
 			const taskNames = (binding?.tasks ?? []).map(id => tasksMap[id]?.title || '').join(' ');
-			const hay = `${session.title || ''} ${ws} ${baseName(ws)} ${catName} ${tags.join(' ')} ${taskNames} ${pref?.summary || ''} ${binding?.note || ''}`.toLowerCase();
+			const hay = `${session.title || ''} ${ws} ${baseName(ws)} ${catNames} ${tags.join(' ')} ${taskNames} ${pref?.summary || ''} ${binding?.note || ''}`.toLowerCase();
 			if (!hay.includes(cleanQuery)) return false;
 		}
 		return true;
@@ -1373,12 +1383,14 @@ function CanvasView({ data, reload, navigate, error, initialWorkspace, canvasOpt
 			}),
 			h("span", { className: "st-topbar-sub" }, "/"),
 			h(StudioSelect, {
-				ariaLabel: '画布分类',
-				title: '按分类筛选',
+				ariaLabel: '画布标签',
+				title: '按标签筛选',
+				searchable: true,
+				searchPlaceholder: '搜索标签名称…',
 				value: categoryFilter,
-				placeholder: '全部分类',
+				placeholder: '全部标签',
 				options: [
-					{ value: '', label: '全部分类', badge: String(primaryWsSessions.length) },
+					{ value: '', label: '全部标签', badge: String(primaryWsSessions.length) },
 					...wsCategories.map(c => ({
 						value: c.id,
 						label: c.name,
@@ -1408,7 +1420,7 @@ function CanvasView({ data, reload, navigate, error, initialWorkspace, canvasOpt
 					className: `wb-seg-btn ${scope === 'uncategorized' ? 'active' : ''}`,
 					'aria-pressed': scope === 'uncategorized',
 					onClick: () => { setScope('uncategorized'); setCategoryFilter(''); },
-				}, '未分类')),
+				}, '未打标签')),
 			h('div', { className: 'st-canvas-search-wrap' },
 				h('svg', { className: 'st-canvas-search-icon', width: 13.5, height: 13.5, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, 'aria-hidden': true },
 					h('circle', { cx: 9, cy: 9, r: 5.5 }),

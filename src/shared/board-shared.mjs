@@ -1,6 +1,8 @@
 import { isLiveSessionKey } from './session-id.mjs';
 
 export const UNCATEGORIZED_ID = 'uncategorized';
+export const UNASSIGNED_REPO_ID = '__no_repo__';
+export const UNASSIGNED_REPO_LABEL = '未指定仓库';
 
 export const DEFAULT_CATEGORIES = [
   { id: 'incident', name: '线上告警', color: '#ef4444' },
@@ -12,7 +14,7 @@ export const DEFAULT_CATEGORIES = [
 
 export const UNCATEGORIZED_META = {
   id: UNCATEGORIZED_ID,
-  name: '未分类',
+  name: '未打标签',
   color: '#94a3b8',
 };
 
@@ -174,6 +176,31 @@ export function resolveCategory(categories, categoryId) {
   return (categories || DEFAULT_CATEGORIES).find(c => c.id === categoryId) || UNCATEGORIZED_META;
 }
 
+export function cleanCategoryIds(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const clean = typeof item === 'string' ? item.trim() : '';
+    if (!clean || clean === UNCATEGORIZED_ID || seen.has(clean)) continue;
+    if (['__proto__', 'constructor', 'prototype'].includes(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export function getSessionCategoryIds(pref, allowedIds = null) {
+  if (!pref || typeof pref !== 'object') return [];
+  const raw = Array.isArray(pref.categories)
+    ? pref.categories
+    : (typeof pref.category === 'string' && pref.category.trim() ? [pref.category] : []);
+  const cleaned = cleanCategoryIds(raw);
+  if (!allowedIds) return cleaned;
+  return cleaned.filter(id => allowedIds.has(id));
+}
+
 export function cleanTags(raw) {
   if (!Array.isArray(raw)) return [];
   const seen = new Set();
@@ -186,6 +213,41 @@ export function cleanTags(raw) {
     if (out.length >= 12) break;
   }
   return out;
+}
+
+export function cleanRepos(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const value of raw) {
+    const str = typeof value === 'string' ? value : value?.name;
+    const clean = String(str || '').trim().slice(0, 64);
+    if (!clean || clean === UNASSIGNED_REPO_ID || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
+export function getWorkspaceRepos(store, workspace = '') {
+  const key = workspaceCategoryKey(workspace);
+  if (!key) return [];
+  const raw = store?.workspaceRepos?.[key];
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    const name = typeof item === 'string' ? item.trim() : String(item?.name || '').trim();
+    if (!name || name === UNASSIGNED_REPO_ID || seen.has(name)) continue;
+    seen.add(name);
+    out.push({
+      name,
+      path: typeof item === 'object' && item?.path ? String(item.path) : '',
+      source: typeof item === 'object' && item?.source === 'manual' ? 'manual' : 'git',
+    });
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export function hexToRgba(hex, alpha = 0.14) {
@@ -301,13 +363,13 @@ export function buildBoardThreads({
       : (session.cwd || '');
     const workspaceName = shortWorkspaceName(cwd, projects);
 
-    // Resolve category strictly against THIS conversation's own workspace categories
+    // Resolve labels strictly against THIS conversation's own workspace labels (multi-select)
     const wsCats = getCategories(store, cwd);
     const wsCatIds = new Set(wsCats.map(c => c.id));
-    const rawCategory = typeof pref.category === 'string' && wsCatIds.has(pref.category)
-      ? pref.category
-      : UNCATEGORIZED_ID;
-    const categoryMeta = resolveCategory(wsCats, rawCategory);
+    const categoryIds = getSessionCategoryIds(pref, wsCatIds);
+    const categoryMetas = categoryIds.map(id => resolveCategory(wsCats, id)).filter(c => c && c.id !== UNCATEGORIZED_ID);
+    const rawCategory = categoryIds[0] || UNCATEGORIZED_ID;
+    const categoryMeta = categoryMetas[0] || UNCATEGORIZED_META;
 
     // Own delegations only (so a fork's delegations stay scoped to the fork card!)
     const seenDel = new Set();
@@ -328,6 +390,7 @@ export function buildBoardThreads({
 
     // Combine tags from sessionPrefs.tags & legacy binding.labels
     const tags = cleanTags([...(pref.tags || []), ...(binding.labels || [])]);
+    const repos = cleanRepos(pref.repos);
 
     // Related task titles for search/display
     const linkedTasks = (Array.isArray(binding.tasks) ? binding.tasks : [])
@@ -407,10 +470,11 @@ export function buildBoardThreads({
       summary,
       workspaceName,
       cwd,
-      categoryMeta.name,
+      ...categoryMetas.map(c => c.name),
       session.model,
       session.engine,
       ...tags,
+      ...repos,
       ...linkedTasks.map(t => t.title),
       ...delegations.map(d => `${d.agentName || d.specialistName || ''} ${d.goal || d.title || ''}`),
     ];
@@ -427,8 +491,11 @@ export function buildBoardThreads({
       lastActiveAtMs,
       category: rawCategory,
       categoryMeta,
+      categories: categoryIds,
+      categoryMetas,
       workspaceCategories: wsCats,
       tags,
+      repos,
       summary,
       linkedTasks,
       parentSessionId,
@@ -479,6 +546,7 @@ export function filterBoardThreads(threads, {
   query = '',
   workspace = '',
   category = '',
+  repo = '',
   timeRange = 'all',
   showArchived = false,
   onlyActive = false,
@@ -497,7 +565,22 @@ export function filterBoardThreads(threads, {
   return (threads || []).filter(t => {
     if (!showArchived && t.isArchived) return false;
     if (onlyActive && t.boardColumn !== 'running' && t.boardColumn !== 'attention') return false;
-    if (category && t.category !== category) return false;
+    if (category) {
+      const catList = Array.isArray(t.categories) ? t.categories : (t.category && t.category !== UNCATEGORIZED_ID ? [t.category] : []);
+      if (category === UNCATEGORIZED_ID) {
+        if (catList.length > 0) return false;
+      } else if (!catList.includes(category)) {
+        return false;
+      }
+    }
+    if (repo) {
+      const list = Array.isArray(t.repos) ? t.repos : [];
+      if (repo === UNASSIGNED_REPO_ID) {
+        if (list.length > 0) return false;
+      } else if (!list.includes(repo)) {
+        return false;
+      }
+    }
     if (normWs) {
       const tWs = t.workspaceKey ?? workspaceCategoryKey(t.cwd);
       if (tWs !== normWs) return false;
@@ -519,7 +602,22 @@ export function formatBoardMarkdown({ title = '对话与迭代汇总', threads =
   ];
   const groups = groupBy === 'status'
     ? BOARD_STATUSES.map(s => ({ id: s.id, name: s.name, items: threads.filter(t => t.boardColumn === s.id) }))
-    : [...categories, UNCATEGORIZED_META].map(c => ({ id: c.id, name: c.name, items: threads.filter(t => t.category === c.id) }));
+    : groupBy === 'repo'
+      ? (() => {
+          const names = [...new Set(threads.flatMap(t => Array.isArray(t.repos) ? t.repos : []))].sort((a, b) => a.localeCompare(b));
+          return [
+            ...names.map(r => ({ id: r, name: r, items: threads.filter(t => (t.repos || []).includes(r)) })),
+            { id: UNASSIGNED_REPO_ID, name: UNASSIGNED_REPO_LABEL, items: threads.filter(t => !(t.repos || []).length) },
+          ];
+        })()
+      : [...categories, UNCATEGORIZED_META].map(c => ({
+          id: c.id,
+          name: c.name,
+          items: threads.filter(t => {
+            const catList = Array.isArray(t.categories) ? t.categories : (t.category && t.category !== UNCATEGORIZED_ID ? [t.category] : []);
+            return c.id === UNCATEGORIZED_ID ? catList.length === 0 : catList.includes(c.id);
+          }),
+        }));
 
   for (const g of groups) {
     if (!g.items.length) continue;
@@ -527,6 +625,7 @@ export function formatBoardMarkdown({ title = '对话与迭代汇总', threads =
     for (const t of g.items) {
       const meta = [];
       if (t.workspaceName) meta.push(t.workspaceName);
+      if (Array.isArray(t.repos) && t.repos.length) meta.push(`仓库:${t.repos.join('/')}`);
       if (t.parentTitle) meta.push(`分叉自 ${t.parentTitle}`);
       if (t.model) meta.push(t.model);
       if (t.forkCount > 0) meta.push(`${t.forkCount} 个子分叉`);

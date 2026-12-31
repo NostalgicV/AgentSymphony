@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { listWorkspaces } from '../core/workspaces.mjs';
 import { isLiveSessionKey } from '../shared/session-id.mjs';
-import { UNCATEGORIZED_ID, UNCATEGORIZED_META, getAllCategoriesForScope, getCategories, resolveCategory, hexToRgba } from '../shared/board-shared.mjs';
+import { UNCATEGORIZED_ID, UNCATEGORIZED_META, getAllCategoriesForScope, getCategories, getSessionCategoryIds, resolveCategory, hexToRgba } from '../shared/board-shared.mjs';
 import { readSavedBoardViews } from './board-view.mjs';
 
 const h = React.createElement;
@@ -102,17 +102,25 @@ export function CommandPalette({
       const wsPath = (typeof b.project === 'string' && b.project.trim()) ? b.project : (session.cwd || '');
       const wsCats = getCategories(stateData?.store, wsPath);
       const wsCatIds = new Set(wsCats.map(c => c.id));
-      const catId = p.category && wsCatIds.has(p.category) ? p.category : UNCATEGORIZED_ID;
-      if (categoryFilter && catId !== categoryFilter) continue;
-      const catMeta = resolveCategory(wsCats, catId);
+      const catIds = getSessionCategoryIds(p, wsCatIds);
+      if (categoryFilter) {
+        if (categoryFilter === UNCATEGORIZED_ID) {
+          if (catIds.length > 0) continue;
+        } else if (!catIds.includes(categoryFilter)) {
+          continue;
+        }
+      }
+      const catMetas = catIds.map(id => resolveCategory(wsCats, id)).filter(c => c && c.id !== UNCATEGORIZED_ID);
       const tags = [...(p.tags || []), ...(b.labels || [])];
-      if (matches(session.title, wsPath, session.cwd, session.id, p.summary, b.note, catMeta.name, ...tags)) {
+      const repos = Array.isArray(p.repos) ? p.repos : [];
+      if (matches(session.title, wsPath, session.cwd, session.id, p.summary, b.note, ...catMetas.map(c => c.name), ...tags, ...repos)) {
         list.push({
           id: `sess-${session.id}`,
           group: '对话会话',
           title: session.title || '未命名对话',
-          subtitle: p.summary || wsPath || '',
-          categoryMeta: catId !== UNCATEGORIZED_ID ? catMeta : null,
+          subtitle: p.summary || (repos.length ? `${repos.join(' / ')} · ${wsPath || ''}` : wsPath || ''),
+          categoryMetas: catMetas,
+          repoHint: repos.length ? (repos.length > 1 ? `${repos[0]} +${repos.length - 1}` : repos[0]) : '',
           hint: p.pinned ? '已置顶' : p.archived ? '已归档' : '',
           run: () => onOpenSession(session.id),
         });
@@ -189,7 +197,7 @@ export function CommandPalette({
         onChange: e => setQuery(e.target.value),
       }),
       h('kbd', { className: 'st-kbd' }, 'ESC')),
-    h('div', { className: 'st-cmdk-cats', role: 'group', 'aria-label': '按分类筛选' },
+    h('div', { className: 'st-cmdk-cats', role: 'group', 'aria-label': '按标签筛选' },
       h('button', {
         type: 'button',
         className: `bd-chip-toggle ${!categoryFilter ? 'active' : ''}`,
@@ -222,14 +230,17 @@ export function CommandPalette({
                 h('span', { className: 'st-cmdk-item-title' }, item.title),
                 item.subtitle ? h('span', { className: 'st-cmdk-item-sub' }, item.subtitle) : null),
               h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
-                item.categoryMeta ? h('span', {
+                item.repoHint ? h('span', { className: 'bd-repo-chip' }, item.repoHint) : null,
+                item.categoryMetas?.length ? item.categoryMetas.slice(0, 2).map(cm => h('span', {
+                  key: cm.id,
                   className: 'bd-cat-pill static',
                   style: {
-                    background: hexToRgba(item.categoryMeta.color, 0.14),
-                    color: item.categoryMeta.color,
-                    borderColor: hexToRgba(item.categoryMeta.color, 0.3),
+                    background: hexToRgba(cm.color, 0.14),
+                    color: cm.color,
+                    borderColor: hexToRgba(cm.color, 0.3),
                   },
-                }, item.categoryMeta.name) : null,
+                }, cm.name)) : null,
+                item.categoryMetas?.length > 2 ? h('span', { className: 'bd-cat-pill static muted' }, `+${item.categoryMetas.length - 2}`) : null,
                 item.hint ? h('span', { className: 'wb-chip' }, item.hint) : null)));
           })
         : h('div', { className: 'st-empty-state', style: { padding: '28px 16px' } }, '没有匹配的对话、工作区或命令')),
